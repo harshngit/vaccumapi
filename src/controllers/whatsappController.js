@@ -86,10 +86,11 @@ const notifyTechnicianJobAssignment = async (jobId, technicianId) => {
     const result = await pool.query(
       `SELECT j.id, j.title, j.scheduled_date, j.start_date, j.end_date,
               t.name AS technician_name, t.phone AS technician_phone,
-              c.name AS client_name
+              c.name AS client_name, a.plant_name
        FROM jobs j
        JOIN technicians t ON t.id = $2
        LEFT JOIN clients c ON c.id = j.client_id
+       LEFT JOIN amc_contracts a ON a.id = j.amc_id
        WHERE j.id = $1`,
       [jobId, technicianId]
     );
@@ -123,7 +124,8 @@ const notifyTechnicianJobAssignment = async (jobId, technicianId) => {
           { type: 'text', text: row.technician_name },
           { type: 'text', text: row.id },
           { type: 'text', text: row.title },
-          { type: 'text', text: row.client_name || 'N/A' },
+          // Template has one client slot — include the AMC plant there when linked
+          { type: 'text', text: row.plant_name ? `${row.client_name || 'N/A'} (Plant: ${row.plant_name})` : (row.client_name || 'N/A') },
           { type: 'text', text: formatJobDate(row) },
           { type: 'text', text: allTechNames },
         ],

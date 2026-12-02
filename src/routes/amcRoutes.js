@@ -142,6 +142,10 @@ router.get('/', protect, getAmcContracts);
  *               title:
  *                 type: string
  *                 example: Annual Vacuum System Maintenance 2025
+ *               plant_name:
+ *                 type: string
+ *                 example: Pune Plant
+ *                 description: Client plant / site covered by this AMC
  *               po_number:
  *                 type: string
  *                 example: PO-2025-001
@@ -322,6 +326,8 @@ router.post('/:id/send-email', protect, authorize('admin', 'manager'), sendAmcEm
  *             type: object
  *             properties:
  *               title:
+ *                 type: string
+ *               plant_name:
  *                 type: string
  *               po_number:
  *                 type: string

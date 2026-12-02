@@ -144,7 +144,7 @@ const getMyData = async (req, res) => {
       pool.query(
         `SELECT j.id, j.title, j.status, j.priority, j.category,
                 j.amount, j.raised_date, j.scheduled_date, j.closed_date,
-                c.name AS client_name, a.title AS amc_title
+                c.name AS client_name, a.title AS amc_title, a.plant_name AS amc_plant_name
          FROM jobs j
          LEFT JOIN clients       c ON c.id = j.client_id
          LEFT JOIN amc_contracts a ON a.id = j.amc_id

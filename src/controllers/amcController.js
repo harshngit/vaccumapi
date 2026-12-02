@@ -115,12 +115,18 @@ const buildAmcContractEmail = (contract) => `
                 <td style="padding:12px 20px;border-bottom:1px solid #f0f0f0;
                            color:#111827;font-size:14px;font-weight:600;">${contract.title}</td>
               </tr>
-              ${contract.po_number ? `
               <tr>
                 <td style="padding:12px 20px;border-bottom:1px solid #f0f0f0;
-                           color:#6b7280;font-size:13px;">PO Number</td>
+                           color:#6b7280;font-size:13px;">Client Name</td>
                 <td style="padding:12px 20px;border-bottom:1px solid #f0f0f0;
-                           color:#111827;font-size:14px;">${contract.po_number}</td>
+                           color:#111827;font-size:14px;">${contract.client_name || '—'}</td>
+              </tr>
+              ${contract.plant_name ? `
+              <tr>
+                <td style="padding:12px 20px;border-bottom:1px solid #f0f0f0;
+                           color:#6b7280;font-size:13px;">Plant</td>
+                <td style="padding:12px 20px;border-bottom:1px solid #f0f0f0;
+                           color:#111827;font-size:14px;">${contract.plant_name}</td>
               </tr>` : ''}
               <tr>
                 <td style="padding:12px 20px;border-bottom:1px solid #f0f0f0;
@@ -372,10 +378,14 @@ const buildServiceReminderEmail = (contract) => `
                 <td style="padding:12px 20px;border-bottom:1px solid #f0f0f0;
                            color:#1d4ed8;font-size:14px;font-weight:700;">${formatDate(contract.next_service_date)}</td>
               </tr>
-              ${contract.po_number ? `
               <tr>
-                <td style="padding:12px 20px;color:#6b7280;font-size:13px;">PO Number</td>
-                <td style="padding:12px 20px;color:#111827;font-size:14px;">${contract.po_number}</td>
+                <td style="padding:12px 20px;${contract.plant_name ? 'border-bottom:1px solid #f0f0f0;' : ''}color:#6b7280;font-size:13px;">Client Name</td>
+                <td style="padding:12px 20px;${contract.plant_name ? 'border-bottom:1px solid #f0f0f0;' : ''}color:#111827;font-size:14px;">${contract.client_name || '—'}</td>
+              </tr>
+              ${contract.plant_name ? `
+              <tr>
+                <td style="padding:12px 20px;color:#6b7280;font-size:13px;">Plant</td>
+                <td style="padding:12px 20px;color:#111827;font-size:14px;">${contract.plant_name}</td>
               </tr>` : ''}
             </table>
           </td>
@@ -446,16 +456,19 @@ const getAmcContracts = async (req, res) => {
     const result = await pool.query(
       `SELECT
          a.id, a.client_id, c.name AS client_name, c.email AS client_email,
-         a.title, a.po_number, a.start_date, a.end_date, a.value,
+         a.title, a.plant_name, a.po_number, a.start_date, a.end_date, a.value,
          a.status, a.next_service_date, a.renewal_reminder_days,
          a.visit_count, a.pumps_count, a.per_pump_price, a.total_price, a.gst_percent,
          a.last_service_date, a.breakdown_visit_count,
          a.service_date_1, a.service_date_2, a.service_date_3,
          a.service_date_4, a.service_date_5, a.service_date_6,
          (a.end_date - CURRENT_DATE) AS days_left,
-         a.created_by_user_id, a.created_at, a.updated_at
+         a.created_by_user_id,
+         NULLIF(TRIM(CONCAT(u.first_name, ' ', u.last_name)), '') AS created_by_name,
+         a.created_at, a.updated_at
        FROM amc_contracts a
        LEFT JOIN clients c ON c.id = a.client_id
+       LEFT JOIN users   u ON u.id = a.created_by_user_id
        ${where}
        ORDER BY a.created_at DESC
        LIMIT $${values.length - 1} OFFSET $${values.length}`,
@@ -493,7 +506,7 @@ const createAmcContract = async (req, res) => {
     const {
       client_id, title, start_date, end_date, value,
       next_service_date, renewal_reminder_days = 30,
-      services = [], pumps = [], po_number,
+      services = [], pumps = [], po_number, plant_name,
       visit_count, pumps_count, per_pump_price, total_price, gst_percent,
       last_service_date, breakdown_visit_count,
       service_date_1, service_date_2, service_date_3,
@@ -568,8 +581,8 @@ const createAmcContract = async (req, res) => {
           last_service_date,
           service_date_1, service_date_2, service_date_3,
           service_date_4, service_date_5, service_date_6,
-          breakdown_visit_count)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+          breakdown_visit_count, plant_name)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
        RETURNING *`,
       [
         amcId, client_id, title.trim(), start_date, end_date,
@@ -585,6 +598,7 @@ const createAmcContract = async (req, res) => {
         service_date_1 || null, service_date_2 || null, service_date_3 || null,
         service_date_4 || null, service_date_5 || null, service_date_6 || null,
         breakdown_visit_count !== undefined && breakdown_visit_count !== null && breakdown_visit_count !== '' ? parseInt(breakdown_visit_count) : null,
+        plant_name ? plant_name.trim() : null,
       ]
     );
 
@@ -686,7 +700,7 @@ const getExpiringContracts = async (req, res) => {
       `SELECT
          a.id, a.client_id, c.name AS client_name,
          c.email AS client_email, c.contact_person,
-         a.title, a.po_number, a.end_date, a.renewal_reminder_days,
+         a.title, a.plant_name, a.po_number, a.end_date, a.renewal_reminder_days,
          a.next_service_date,
          (a.end_date - CURRENT_DATE) AS days_left
        FROM amc_contracts a
@@ -714,16 +728,19 @@ const getAmcById = async (req, res) => {
     const result = await pool.query(
       `SELECT
          a.id, a.client_id, c.name AS client_name, c.email AS client_email,
-         a.title, a.po_number, a.start_date, a.end_date, a.value,
+         a.title, a.plant_name, a.po_number, a.start_date, a.end_date, a.value,
          a.status, a.next_service_date, a.renewal_reminder_days,
          a.visit_count, a.pumps_count, a.per_pump_price, a.total_price, a.gst_percent,
          a.last_service_date, a.breakdown_visit_count,
          a.service_date_1, a.service_date_2, a.service_date_3,
          a.service_date_4, a.service_date_5, a.service_date_6,
          (a.end_date - CURRENT_DATE) AS days_left,
-         a.created_by_user_id, a.created_at, a.updated_at
+         a.created_by_user_id,
+         NULLIF(TRIM(CONCAT(u.first_name, ' ', u.last_name)), '') AS created_by_name,
+         a.created_at, a.updated_at
        FROM amc_contracts a
        LEFT JOIN clients c ON c.id = a.client_id
+       LEFT JOIN users   u ON u.id = a.created_by_user_id
        WHERE a.id = $1`,
       [id]
     );
@@ -770,7 +787,7 @@ const sendAmcEmail = async (req, res) => {
     const result = await pool.query(
       `SELECT
          a.id, a.client_id, c.name AS client_name,
-         a.title, a.po_number, a.start_date, a.end_date, a.value,
+         a.title, a.plant_name, a.start_date, a.end_date, a.value,
          a.next_service_date
        FROM amc_contracts a
        LEFT JOIN clients c ON c.id = a.client_id
@@ -831,7 +848,7 @@ const updateAmcContract = async (req, res) => {
     const {
       title, end_date, value,
       next_service_date, renewal_reminder_days,
-      services, pumps, po_number,
+      services, pumps, po_number, plant_name,
       visit_count, pumps_count, per_pump_price, total_price, gst_percent,
       last_service_date, breakdown_visit_count,
       service_date_1, service_date_2, service_date_3,
@@ -839,6 +856,7 @@ const updateAmcContract = async (req, res) => {
     } = req.body;
 
     const newTitle           = title                ? title.trim()               : cur.title;
+    const newPlantName       = plant_name           !== undefined ? (plant_name ? plant_name.trim() : null) : cur.plant_name;
     const newEndDate         = end_date             || cur.end_date;
     const newValue           = value                !== undefined ? parseFloat(value) : cur.value;
     const newNextServiceDate = next_service_date    !== undefined ? next_service_date  : cur.next_service_date;
@@ -906,8 +924,8 @@ const updateAmcContract = async (req, res) => {
            total_price=$11, gst_percent=$12, last_service_date=$13,
            service_date_1=$14, service_date_2=$15, service_date_3=$16,
            service_date_4=$17, service_date_5=$18, service_date_6=$19,
-           breakdown_visit_count=$20
-       WHERE id=$21
+           breakdown_visit_count=$20, plant_name=$21
+       WHERE id=$22
        RETURNING *`,
       [newTitle, newEndDate, newValue, newStatus,
        newNextServiceDate, newReminderDays, newPoNumber || null,
@@ -915,7 +933,7 @@ const updateAmcContract = async (req, res) => {
        newLastServiceDate,
        newServiceDate1, newServiceDate2, newServiceDate3,
        newServiceDate4, newServiceDate5, newServiceDate6,
-       newBreakdownVisitCount,
+       newBreakdownVisitCount, newPlantName,
        id]
     );
 
@@ -1008,16 +1026,24 @@ const deleteAmcContract = async (req, res) => {
 
 // ────────────────────────────────────────────────────────────
 // GET /api/amc/export/excel
-// AMC Excel export — 14 columns per AMC contract
-// Optional: ?status=Active &client_id=5 &year=2026
+// AMC visit calendar export — one row per scheduled visit
+// (service_date_1..N from each contract's AMC calendar).
+// Optional: ?status=Active &client_id=5 &year=2026 (year of the visit date)
 // ────────────────────────────────────────────────────────────
 const fmtDate = (d) => d
   ? new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' })
   : '—';
 
+const ordinal = (n) => {
+  const s = ['th', 'st', 'nd', 'rd'];
+  const v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+};
+
 const getAmcExcel = async (req, res) => {
   try {
     const { status, client_id, year } = req.query;
+    const yearNum = year ? parseInt(year) : null;
 
     const conditions = [];
     const values     = [];
@@ -1030,84 +1056,156 @@ const getAmcExcel = async (req, res) => {
       values.push(parseInt(client_id));
       conditions.push(`a.client_id = $${values.length}`);
     }
-    if (year) {
-      values.push(parseInt(year));
-      conditions.push(`EXTRACT(YEAR FROM a.start_date) = $${values.length}`);
-    }
 
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const result = await pool.query(
+    const amcResult = await pool.query(
       `SELECT
-         a.id                                                                          AS amc_id,
-         EXTRACT(YEAR FROM COALESCE(a.next_service_date, a.start_date))::int          AS year,
-         COALESCE(a.next_service_date, a.start_date)                                  AS visit_date,
-         -- Technician names from the most recent job for this client
-         (
-           SELECT string_agg(t.name, ', ' ORDER BY jt.assigned_at)
-           FROM jobs lj
-           JOIN job_technicians jt ON jt.job_id = lj.id
-           JOIN technicians t     ON t.id = jt.technician_id
-           WHERE lj.client_id = a.client_id
-             AND lj.id = (
-               SELECT id FROM jobs WHERE client_id = a.client_id
-               ORDER BY created_at DESC LIMIT 1
-             )
-         )                                                                             AS technician_names,
-         c.name                                                                        AS client_name,
-         -- Visit category from the most recent job
-         (
-           SELECT j2.category FROM jobs j2
-           WHERE j2.client_id = a.client_id
-           ORDER BY j2.created_at DESC LIMIT 1
-         )                                                                             AS visit_category,
-         -- Service report: any report received for any job of this client
-         CASE WHEN EXISTS (
-           SELECT 1 FROM reports r
-           JOIN jobs j3 ON j3.id = r.job_id
-           WHERE j3.client_id = a.client_id
-         ) THEN 'Received' ELSE 'Not Received' END                                    AS service_report_status,
-         -- Pending visit: any open job for this client
-         CASE WHEN EXISTS (
-           SELECT 1 FROM jobs j4
-           WHERE j4.client_id = a.client_id
-             AND j4.status NOT IN ('Closed', 'Cancelled')
-         ) THEN 'Yes' ELSE 'No' END                                                   AS pending_visit,
-         a.status                                                                      AS amc_po_status,
-         a.service_date_1,
-         a.service_date_2,
-         a.service_date_3,
-         a.service_date_4,
-         a.service_date_5,
-         a.service_date_6
+         a.id, a.client_id, a.title, a.plant_name, a.status,
+         a.start_date, a.end_date, a.visit_count,
+         a.service_date_1, a.service_date_2, a.service_date_3,
+         a.service_date_4, a.service_date_5, a.service_date_6,
+         c.name AS client_name
        FROM amc_contracts a
        LEFT JOIN clients c ON c.id = a.client_id
        ${where}
-       ORDER BY a.created_at DESC`,
+       ORDER BY c.name ASC, a.id ASC`,
       values
     );
+    const amcs = amcResult.rows;
 
-    const rows = result.rows;
+    // ── Jobs that belong to these AMCs ───────────────────────
+    // Linked by amc_id, or unlinked "AMC Visit" jobs for the same client
+    // that fall inside the contract period (± 30 days).
+    const jobsByAmc = {};
+    if (amcs.length) {
+      const jobsResult = await pool.query(
+        `SELECT
+           a.id AS amc_id, j.id, j.category, j.status,
+           COALESCE(j.scheduled_date, j.start_date, j.raised_date) AS job_date,
+           (
+             SELECT string_agg(t.name, ', ' ORDER BY jt.assigned_at)
+             FROM job_technicians jt
+             JOIN technicians t ON t.id = jt.technician_id
+             WHERE jt.job_id = j.id
+           ) AS technician_names,
+           EXISTS (SELECT 1 FROM reports r WHERE r.job_id = j.id) AS has_report
+         FROM amc_contracts a
+         JOIN jobs j
+           ON j.amc_id = a.id
+           OR (j.amc_id IS NULL AND j.client_id = a.client_id AND j.category = 'AMC Visit'
+               AND COALESCE(j.scheduled_date, j.start_date, j.raised_date)
+                   BETWEEN a.start_date - 30 AND a.end_date + 30)
+         WHERE a.id = ANY($1)
+           AND j.status <> 'Cancelled'`,
+        [amcs.map(a => a.id)]
+      );
+      for (const j of jobsResult.rows) {
+        (jobsByAmc[j.amc_id] = jobsByAmc[j.amc_id] || []).push(j);
+      }
+    }
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    // ── Expand each AMC into its scheduled visits ────────────
+    const rows = [];
+    for (const amc of amcs) {
+      const visitTotal = Math.min(parseInt(amc.visit_count) || SERVICE_DATE_FIELDS.length, SERVICE_DATE_FIELDS.length);
+      const visits = [];
+      for (let i = 1; i <= visitTotal; i++) {
+        const d = amc[`service_date_${i}`];
+        if (d) visits.push({ no: i, date: new Date(d), jobs: [] });
+      }
+
+      // Attach each job to the scheduled visit closest to its date
+      if (visits.length) {
+        for (const job of jobsByAmc[amc.id] || []) {
+          if (!job.job_date) continue;
+          const jd = new Date(job.job_date).getTime();
+          let best = visits[0];
+          for (const v of visits) {
+            if (Math.abs(v.date.getTime() - jd) < Math.abs(best.date.getTime() - jd)) best = v;
+          }
+          best.jobs.push(job);
+        }
+      }
+
+      const base = {
+        amc_id:      amc.id,
+        client_name: amc.client_name || '—',
+        plant_name:  amc.plant_name  || '—',
+        amc_status:  amc.status,
+      };
+
+      if (!visits.length) {
+        // No AMC calendar set — still list the contract so it isn't missed
+        const startYear = amc.start_date ? new Date(amc.start_date).getFullYear() : null;
+        if (yearNum && startYear !== yearNum) continue;
+        rows.push({
+          ...base,
+          year: startYear, visit_date: null, visit_label: 'Not scheduled',
+          technician_names: null, visit_category: null,
+          visit_status: 'Not Scheduled', service_report_status: 'Not Received',
+        });
+        continue;
+      }
+
+      for (const v of visits) {
+        if (yearNum && v.date.getFullYear() !== yearNum) continue;
+
+        const closed = v.jobs.some(j => j.status === 'Closed');
+        let visitStatus;
+        if (closed)                 visitStatus = 'Completed';
+        else if (v.jobs.length)     visitStatus = 'Scheduled';
+        else if (v.date < today)    visitStatus = 'Overdue';
+        else                        visitStatus = 'Upcoming';
+
+        const techNames = [...new Set(
+          v.jobs.flatMap(j => (j.technician_names || '').split(', ').filter(Boolean))
+        )].join(', ');
+        const categories = [...new Set(v.jobs.map(j => j.category).filter(Boolean))].join(', ');
+
+        rows.push({
+          ...base,
+          year:                  v.date.getFullYear(),
+          visit_date:            v.date,
+          visit_label:           `${ordinal(v.no)} of ${visits.length}`,
+          technician_names:      techNames || null,
+          visit_category:        categories || 'AMC Visit',
+          visit_status:          visitStatus,
+          service_report_status: v.jobs.some(j => j.has_report) ? 'Received' : 'Not Received',
+        });
+      }
+    }
+
+    // Calendar order: by visit date, unscheduled contracts last
+    rows.sort((x, y) => {
+      if (!x.visit_date && !y.visit_date) return 0;
+      if (!x.visit_date) return 1;
+      if (!y.visit_date) return -1;
+      return x.visit_date - y.visit_date;
+    });
 
     // ── Build workbook ───────────────────────────────────────
     const wb = new ExcelJS.Workbook();
     wb.creator = 'VDTI Service Hub';
     wb.created = new Date();
 
-    const ws = wb.addWorksheet('AMC Contracts');
+    const ws = wb.addWorksheet('AMC Visit Calendar');
 
     // ── Title ────────────────────────────────────────────────
-    ws.mergeCells('A1:N1');
+    ws.mergeCells('A1:K1');
     const titleCell = ws.getCell('A1');
-    titleCell.value = `AMC Contract Report${year ? ` — ${year}` : ''}${status ? ` (${status})` : ''}`;
+    titleCell.value = `AMC Visit Calendar${year ? ` — ${year}` : ''}${status ? ` (${status})` : ''}`;
     titleCell.font      = { bold: true, size: 16, color: { argb: 'FF1F2937' } };
     titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
     ws.getRow(1).height = 35;
 
     // ── Info row ─────────────────────────────────────────────
-    ws.mergeCells('A2:N2');
+    ws.mergeCells('A2:K2');
     const infoCell = ws.getCell('A2');
-    infoCell.value = `Generated on: ${new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' })}  |  Total Contracts: ${rows.length}`;
+    infoCell.value = `Generated on: ${new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' })}  |  Contracts: ${new Set(rows.map(r => r.amc_id)).size}  |  Visits: ${rows.filter(r => r.visit_date).length}`;
     infoCell.font      = { size: 10, italic: true, color: { argb: 'FF6B7280' } };
     infoCell.alignment = { horizontal: 'center' };
 
@@ -1115,10 +1213,8 @@ const getAmcExcel = async (req, res) => {
 
     // ── Headers ──────────────────────────────────────────────
     const headers = [
-      'Year', 'Date', 'Technician Name', 'Client Name',
-      'Visit Category', 'Service Report', 'Pending Visit', 'AMC PO Status',
-      '1st Visit Date', '2nd Visit Date', '3rd Visit Date',
-      '4th Visit Date', '5th Visit Date', '6th Visit Date',
+      'Year', 'Visit Date', 'Visit No.', 'AMC ID', 'Client Name', 'Client Plant',
+      'Technician Name', 'Visit Category', 'Visit Status', 'Service Report', 'AMC Status',
     ];
 
     const headerRow = ws.addRow(headers);
@@ -1138,24 +1234,28 @@ const getAmcExcel = async (req, res) => {
       'Expiring Soon': 'FFB45309',
       'Expired':       'FFB91C1C',
     };
+    const visitStatusColors = {
+      'Completed':     'FF065F46',
+      'Scheduled':     'FF1D4ED8',
+      'Upcoming':      'FF6B7280',
+      'Overdue':       'FFB91C1C',
+      'Not Scheduled': 'FFB45309',
+    };
 
     // ── Data rows ────────────────────────────────────────────
     rows.forEach((v, i) => {
       const row = ws.addRow([
         v.year || '—',
         v.visit_date ? fmtDate(v.visit_date) : '—',
+        v.visit_label,
+        v.amc_id,
+        v.client_name,
+        v.plant_name,
         v.technician_names || 'Not Assigned',
-        v.client_name      || '—',
         v.visit_category   || '—',
+        v.visit_status,
         v.service_report_status,
-        v.pending_visit,
-        v.amc_po_status,
-        fmtDate(v.service_date_1),
-        fmtDate(v.service_date_2),
-        fmtDate(v.service_date_3),
-        fmtDate(v.service_date_4),
-        fmtDate(v.service_date_5),
-        fmtDate(v.service_date_6),
+        v.amc_status,
       ]);
 
       row.eachCell((cell) => {
@@ -1171,47 +1271,42 @@ const getAmcExcel = async (req, res) => {
       // Alternate row shading
       if (i % 2 === 1) {
         row.eachCell((cell) => {
-          if (!cell.fill || !cell.fill.fgColor || cell.fill.fgColor.argb === 'FF000000') {
-            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF9FAFB' } };
-          }
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF9FAFB' } };
         });
       }
 
-      // Service Report (col 6)
-      const srCell = row.getCell(6);
+      // Year, Visit Date, Visit No. (cols 1–3)
+      [1, 2, 3].forEach(c => { row.getCell(c).alignment = { horizontal: 'center', vertical: 'middle' }; });
+
+      // Visit Status (col 9)
+      const vsCell = row.getCell(9);
+      vsCell.font      = { bold: true, color: { argb: visitStatusColors[v.visit_status] || 'FF6B7280' } };
+      vsCell.alignment = { horizontal: 'center', vertical: 'middle' };
+
+      // Service Report (col 10)
+      const srCell = row.getCell(10);
       srCell.font      = { bold: true, color: { argb: v.service_report_status === 'Received' ? 'FF065F46' : 'FFB91C1C' } };
       srCell.alignment = { horizontal: 'center', vertical: 'middle' };
 
-      // Pending Visit (col 7)
-      const pvCell = row.getCell(7);
-      pvCell.font      = { bold: true, color: { argb: v.pending_visit === 'Yes' ? 'FFB45309' : 'FF065F46' } };
-      pvCell.alignment = { horizontal: 'center', vertical: 'middle' };
-
-      // AMC PO Status (col 8)
-      const amcCell = row.getCell(8);
-      amcCell.font      = { bold: true, color: { argb: amcStatusColors[v.amc_po_status] || 'FF6B7280' } };
+      // AMC Status (col 11)
+      const amcCell = row.getCell(11);
+      amcCell.font      = { bold: true, color: { argb: amcStatusColors[v.amc_status] || 'FF6B7280' } };
       amcCell.alignment = { horizontal: 'center', vertical: 'middle' };
-
-      // Year (col 1)
-      row.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
     });
 
     // ── Column widths ────────────────────────────────────────
     ws.columns = [
       { width: 8  },  // Year
-      { width: 16 },  // Date
+      { width: 14 },  // Visit Date
+      { width: 12 },  // Visit No.
+      { width: 12 },  // AMC ID
+      { width: 28 },  // Client Name
+      { width: 22 },  // Client Plant
       { width: 26 },  // Technician Name
-      { width: 26 },  // Client Name
-      { width: 22 },  // Visit Category
-      { width: 20 },  // Service Report
-      { width: 14 },  // Pending Visit
-      { width: 16 },  // AMC PO Status
-      { width: 15 },  // 1st Visit Date
-      { width: 15 },  // 2nd Visit Date
-      { width: 15 },  // 3rd Visit Date
-      { width: 15 },  // 4th Visit Date
-      { width: 15 },  // 5th Visit Date
-      { width: 15 },  // 6th Visit Date
+      { width: 18 },  // Visit Category
+      { width: 15 },  // Visit Status
+      { width: 16 },  // Service Report
+      { width: 15 },  // AMC Status
     ];
 
     // ── Summary section ──────────────────────────────────────
@@ -1219,17 +1314,15 @@ const getAmcExcel = async (req, res) => {
     ws.addRow([]);
     ws.addRow(['Summary']).getCell(1).font = { bold: true, size: 13 };
 
-    const statusCounts = {};
+    const visitCounts  = {};
     let receivedCount  = 0;
-    let pendingCount   = 0;
     for (const v of rows) {
-      statusCounts[v.amc_po_status] = (statusCounts[v.amc_po_status] || 0) + 1;
+      visitCounts[v.visit_status] = (visitCounts[v.visit_status] || 0) + 1;
       if (v.service_report_status === 'Received') receivedCount++;
-      if (v.pending_visit === 'Yes')              pendingCount++;
     }
 
-    ws.addRow(['AMC Status Breakdown']).getCell(1).font = { bold: true, size: 11 };
-    for (const [stat, count] of Object.entries(statusCounts)) {
+    ws.addRow(['Visit Status Breakdown']).getCell(1).font = { bold: true, size: 11 };
+    for (const [stat, count] of Object.entries(visitCounts)) {
       ws.addRow(['', stat, count]);
     }
     ws.addRow(['', 'Total', rows.length]).getCell(3).font = { bold: true };
@@ -1238,10 +1331,9 @@ const getAmcExcel = async (req, res) => {
     ws.addRow(['Service Report Summary']).getCell(1).font = { bold: true, size: 11 };
     ws.addRow(['', 'Received',     receivedCount]);
     ws.addRow(['', 'Not Received', rows.length - receivedCount]);
-    ws.addRow(['', 'Pending Visits', pendingCount]);
 
     // ── Send file ─────────────────────────────────────────────
-    const filename = `AMC_Report${year ? `_${year}` : ''}${status ? `_${status}` : ''}.xlsx`;
+    const filename = `AMC_Visit_Calendar${year ? `_${year}` : ''}${status ? `_${status}` : ''}.xlsx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
 

@@ -205,7 +205,7 @@ router.post('/', protect, authorize('admin', 'manager', 'engineer'), createJob);
  *         example: JOB-0001
  *     responses:
  *       200:
- *         description: Job found (includes amc_id, amc_title, amc_status, amc_po_number)
+ *         description: Job found (includes amc_id, amc_title, amc_status, amc_plant_name)
  *       404:
  *         description: Job not found
  */

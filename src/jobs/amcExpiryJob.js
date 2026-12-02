@@ -109,7 +109,7 @@ const runServiceDateReminderCheck = async () => {
     // Fire exactly when (next_service_date - TODAY) = 10 days
     const result = await pool.query(`
       SELECT
-        a.id, a.title, a.next_service_date, a.po_number,
+        a.id, a.title, a.next_service_date, a.po_number, a.plant_name,
         c.name  AS client_name,
         c.email AS client_email,
         c.phone AS client_phone,
@@ -190,7 +190,7 @@ const runNumberedServiceDateReminderCheck = async () => {
   try {
     const unionParts = [1, 2, 3, 4, 5, 6].map(n => `
       SELECT
-        a.id, a.title, a.po_number,
+        a.id, a.title, a.po_number, a.plant_name,
         a.service_date_${n} AS next_service_date, ${n} AS service_number,
         c.name  AS client_name,
         c.email AS client_email,
@@ -294,7 +294,8 @@ const buildVisitReminderEmail = (amc, daysLeft) => `
     <tr><td>AMC Contract</td><td><strong>${amc.id}</strong></td></tr>
     <tr><td>Title</td><td>${amc.title}</td></tr>
     <tr><td>Visit Date</td><td><strong>${amc.next_service_date}</strong></td></tr>
-    <tr><td>PO Number</td><td>${amc.po_number || 'N/A'}</td></tr>
+    <tr><td>Client</td><td>${amc.client_name || 'N/A'}</td></tr>
+    ${amc.plant_name ? `<tr><td>Plant</td><td>${amc.plant_name}</td></tr>` : ''}
     ${amc.technician_name ? `<tr><td>Technician</td><td>${amc.technician_name}</td></tr>` : ''}
   </table>
   <p>Please ensure your site is accessible on the visit date. Contact us for any rescheduling.</p>
@@ -321,10 +322,10 @@ const buildVisitReminderEmailAdmin = (amc, daysLeft) => `
   <p>An AMC visit is scheduled in <strong>${daysLeft} day${daysLeft !== 1 ? 's' : ''}</strong>. Please ensure a technician is assigned.</p>
   <table>
     <tr><td>Client</td><td><strong>${amc.client_name || 'N/A'}</strong></td></tr>
+    <tr><td>Plant</td><td>${amc.plant_name || 'N/A'}</td></tr>
     <tr><td>AMC Contract</td><td>${amc.id}</td></tr>
     <tr><td>Title</td><td>${amc.title}</td></tr>
     <tr><td>Visit Date</td><td><strong>${amc.next_service_date}</strong></td></tr>
-    <tr><td>PO Number</td><td>${amc.po_number || 'N/A'}</td></tr>
     <tr><td>Technician</td><td>${amc.technician_name || '<span style="color:red">Not assigned</span>'}</td></tr>
     <tr><td>Client Email</td><td>${amc.client_email || 'N/A'}</td></tr>
     <tr><td>Client Phone</td><td>${amc.client_phone || 'N/A'}</td></tr>
@@ -339,7 +340,7 @@ const runVisitReminderCheck = async () => {
     const dateFields = ['next_service_date', ...Array.from({ length: 6 }, (_, i) => `service_date_${i + 1}`)];
     const unionParts = dateFields.map(field => `
       SELECT
-        a.id, a.title, a.po_number,
+        a.id, a.title, a.po_number, a.plant_name,
         a.${field} AS next_service_date,
         c.name  AS client_name,
         c.email AS client_email,

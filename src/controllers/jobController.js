@@ -68,7 +68,7 @@ const getJobs = async (req, res) => {
       `SELECT
          j.id, j.title, j.description,
          j.client_id, c.name AS client_name,
-         j.amc_id,    a.title AS amc_title,
+         j.amc_id,    a.title AS amc_title, a.plant_name AS amc_plant_name,
          j.status, j.priority, j.category, j.amount,
          j.raised_date, j.scheduled_date, j.start_date, j.end_date, j.closed_date,
          j.raised_by_user_id,
@@ -145,7 +145,7 @@ const getJobsByUser = async (req, res) => {
       `SELECT
          j.id, j.title, j.description,
          j.client_id, c.name AS client_name,
-         j.amc_id,    a.title AS amc_title,
+         j.amc_id,    a.title AS amc_title, a.plant_name AS amc_plant_name,
          j.status, j.priority, j.category, j.amount,
          j.raised_date, j.scheduled_date, j.start_date, j.end_date, j.closed_date,
          j.raised_by_user_id,
@@ -329,8 +329,8 @@ const getJobById = async (req, res) => {
       `SELECT
          j.id, j.title, j.description,
          j.client_id, c.name AS client_name,
-         j.amc_id,    a.title AS amc_title,
-         a.status AS amc_status, a.po_number AS amc_po_number,
+         j.amc_id,    a.title AS amc_title, a.plant_name AS amc_plant_name,
+         a.status AS amc_status,
          j.status, j.priority, j.category, j.amount,
          j.raised_date, j.scheduled_date, j.start_date, j.end_date, j.closed_date,
          j.raised_by_user_id,
