@@ -13,6 +13,7 @@ const {
   deleteAmcContract,
   sendAmcEmail,
   getAmcExcel,
+  getAmcFullExport,
   getAmcCalendar,
   syncAllAmcVisits,
 } = require('../controllers/amcController');
@@ -76,6 +77,29 @@ router.get('/expiring', protect, authorize('admin', 'manager'), getExpiringContr
  *               format: binary
  */
 router.get('/export/excel', protect, authorize('admin', 'manager'), getAmcExcel);
+
+/**
+ * @swagger
+ * /api/amc/export/full:
+ *   get:
+ *     summary: Full AMC Calendar workbook in the office format (one file, all sheets)
+ *     description: |
+ *       Sheets — register named like "26-27", Calender (per pump service dates + next service),
+ *       Visit Planner (technicians × days), Visit Schedule (every visit in the period), Month View, Region.
+ *     tags: [AMC]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - { in: query, name: year,         schema: { type: integer, example: 2026 }, description: "Financial year start (default: current FY)" }
+ *       - { in: query, name: fy,           schema: { type: string, example: "1" }, description: "Default 1 (Apr–Mar); 0 = calendar year" }
+ *       - { in: query, name: client_id,    schema: { type: integer } }
+ *       - { in: query, name: plant_id,     schema: { type: integer } }
+ *       - { in: query, name: status,       schema: { type: string } }
+ *       - { in: query, name: planner_from, schema: { type: string, format: date }, description: "Default: Monday of this week" }
+ *       - { in: query, name: planner_to,   schema: { type: string, format: date }, description: "Default: planner_from + 6 weeks (max 93 days)" }
+ *     responses:
+ *       200: { description: Excel file }
+ */
+router.get('/export/full', protect, authorize('admin', 'manager'), getAmcFullExport);
 
 /**
  * @swagger

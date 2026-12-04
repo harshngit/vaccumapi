@@ -11,6 +11,9 @@ const { logActivity } = require('./activityController');
 const ERROR_CODES = require('../utils/errorCodes');
 const { sendWhatsAppTemplateMessage, formatWhatsAppNumber } = require('./whatsappController');
 const { sendNotification } = require('./emailController');
+const {
+  loadVisits, addVisitScheduleSheet, addVisitPlannerSheet,
+} = require('./visitReportController');
 const { isValidEmail } = require('../utils/validators');
 const { syncAmcVisits } = require('../services/amcVisitSync');
 const {
@@ -1535,186 +1538,189 @@ const addTitle = (ws, colCount, title, info) => {
 
 const ordinalLabel = (n) => ['1st', '2nd', '3rd'][n - 1] || `${n}th`;
 
-const getAmcExcel = async (req, res) => {
-  try {
-    const period = resolvePeriod(req.query);
-    const { status, client_id, plant_id } = req.query;
-    const amcs = await loadAmcCalendar({ start: period.start, end: period.end, client_id, plant_id, status });
-    const today = toYmd(new Date());
-    const generated = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric' });
+// ────────────────────────────────────────────────────────────
+// Adds the AMC Calendar sheets to a workbook:
+//   AMC Register · Calender (per pump) · [afterCalender sheets] ·
+//   Month View · Visit List (optional) · Region
+// ────────────────────────────────────────────────────────────
+const addAmcCalendarSheets = async (wb, { period, amcs, status }, {
+  registerSheetName = 'AMC Register', visitList = true, afterCalender = null,
+} = {}) => {
+  const today = toYmd(new Date());
+  const generated = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric' });
 
-    const wb = new ExcelJS.Workbook();
-    wb.creator = 'VDTI Service Hub';
-    wb.created = new Date();
+  // ── Sheet 1: AMC Register ─────────────────────────────────
+  const reg = wb.addWorksheet(registerSheetName, { views: [{ state: 'frozen', ySplit: 3 }] });
+  const regHeaders = [
+    'Status', 'Days Left', 'Company', 'Plant', 'Region', 'User', 'PO No.', 'No. of Pumps',
+    'Tenure Start', 'Tenure End', 'No. of Service', 'Nature', 'Breakdown', 'Per Pump', 'Total', 'Per Visit',
+  ];
+  addTitle(reg, regHeaders.length,
+    `AMC Register — ${period.label}${status ? ` (${status})` : ''}`,
+    `Today's Date: ${fmtDate(today)}  |  Warning days: renewal reminder set on each contract  |  Contracts: ${amcs.length}  |  Generated: ${generated}`);
+  styleHeaderRow(reg.addRow(regHeaders));
 
-    // ── Sheet 1: AMC Register ─────────────────────────────────
-    const reg = wb.addWorksheet('AMC Register', { views: [{ state: 'frozen', ySplit: 3 }] });
-    const regHeaders = [
-      'Status', 'Days Left', 'Company', 'Plant', 'Region', 'User', 'PO No.', 'No. of Pumps',
-      'Tenure Start', 'Tenure End', 'No. of Service', 'Nature', 'Breakdown', 'Per Pump', 'Total', 'Per Visit',
-    ];
-    addTitle(reg, regHeaders.length,
-      `AMC Register — ${period.label}${status ? ` (${status})` : ''}`,
-      `Today's Date: ${fmtDate(today)}  |  Warning days: renewal reminder set on each contract  |  Contracts: ${amcs.length}  |  Generated: ${generated}`);
-    styleHeaderRow(reg.addRow(regHeaders));
-
-    [...amcs]
-      .sort((x, y) => (x.end_date < y.end_date ? -1 : x.end_date > y.end_date ? 1 : 0))
-      .forEach((a) => {
-        const pumps    = parseInt(a.pumps_count) || 0;
-        const perPump  = a.per_pump_price != null ? parseFloat(a.per_pump_price) : null;
-        const total    = a.total_price != null ? parseFloat(a.total_price) : (perPump != null ? perPump * pumps : null);
-        const services = parseInt(a.visit_count) || null;
-        const row = reg.addRow([
-          a.register_status,
-          a.days_left,
-          a.client_name || '—',
-          a.plant_name || '—',
-          a.region || '—',
-          a.contact_person || '—',
-          a.po_number || '—',
-          pumps,
-          xlDate(a.start_date),
-          xlDate(a.end_date),
-          services ?? '—',
-          a.nature || '—',
-          a.breakdown_visit_count ?? '—',
-          perPump,
-          total,
-          perPump != null && services ? Math.round((perPump / services) * 100) / 100 : null,
-        ]);
-        borderRow(row, regHeaders.length);
-        const st = REGISTER_STATUS[a.register_status];
-        row.getCell(1).font = { bold: true, color: { argb: st.font } };
-        row.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: st.fill } };
-        row.getCell(2).font = { bold: true, color: { argb: st.font } };
-        [9, 10].forEach(c => { row.getCell(c).numFmt = DATE_FMT; });
-        [14, 15, 16].forEach(c => { row.getCell(c).numFmt = MONEY_FMT; });
-        [1, 2, 8, 9, 10, 11, 13].forEach(c => { row.getCell(c).alignment = { horizontal: 'center', vertical: 'middle' }; });
-      });
-
-    reg.columns = [
-      { width: 16 }, { width: 10 }, { width: 24 }, { width: 18 }, { width: 14 }, { width: 20 }, { width: 22 }, { width: 11 },
-      { width: 12 }, { width: 12 }, { width: 11 }, { width: 12 }, { width: 11 }, { width: 12 }, { width: 13 }, { width: 11 },
-    ];
-    reg.autoFilter = { from: { row: 3, column: 1 }, to: { row: 3, column: regHeaders.length } };
-
-    // ── Sheet 2: Calender — one row per pump ──────────────────
-    const maxDone = Math.max(0, ...amcs.flatMap(a => a.pumps.map(p => p.service_dates.length)));
-    const maxPlanned = Math.max(0, ...amcs.map(a => parseInt(a.visit_count) || 0));
-    const serviceCols = Math.min(8, Math.max(4, maxDone, maxPlanned));
-
-    const cal = wb.addWorksheet('Calender', { views: [{ state: 'frozen', xSplit: 3, ySplit: 3 }] });
-    const calHeaders = [
-      'No. of Service', 'Company', 'Plant', 'Users', 'Model', 'SR No.', 'Tenure Start', 'Tenure End',
-      ...Array.from({ length: serviceCols }, (_, i) => `${ordinalLabel(i + 1)} Service`),
-      'Breakdown', 'Next Service', 'AMC ID',
-    ];
-    const firstServiceCol = 9;
-    const nextCol = firstServiceCol + serviceCols + 1;
-    addTitle(cal, calHeaders.length,
-      `AMC Calender — ${period.label}`,
-      `Service dates are the dates each pump was actually serviced. Next Service = last service + interval for the AMC's nature. Generated: ${generated}`);
-    styleHeaderRow(cal.addRow(calHeaders));
-
-    let shade = false;
-    for (const a of amcs) {
-      shade = !shade;
-      // AMC with no pumps registered: one row using its completed visits
-      const pumpRows = a.pumps.length ? a.pumps : [{
-        model_number: '—', serial_number: '—',
-        service_dates: a.visits.filter(v => v.visit_status === 'Completed' && v.category !== 'Breakdown').map(v => v.visit_date),
-        breakdown_dates: a.visits.filter(v => v.category === 'Breakdown').map(v => v.visit_date),
-        next_service: a.next_planned,
-      }];
-
-      pumpRows.forEach((pump, idx) => {
-        const row = cal.addRow([
-          idx === 0 ? (parseInt(a.visit_count) || '—') : '',
-          a.client_name || '—',
-          a.plant_name || '—',
-          a.contact_person || '—',
-          pump.model_number || '—',
-          pump.serial_number || '—',
-          xlDate(a.start_date),
-          xlDate(a.end_date),
-          ...Array.from({ length: serviceCols }, (_, i) => xlDate(pump.service_dates[i])),
-          pump.breakdown_dates.map(d => fmtDate(d)).join(', '),
-          xlDate(pump.next_service),
-          a.id,
-        ]);
-        borderRow(row, calHeaders.length);
-        for (let c = 7; c < firstServiceCol + serviceCols; c++) {
-          row.getCell(c).numFmt = DATE_FMT;
-          row.getCell(c).alignment = { horizontal: 'center', vertical: 'middle' };
-        }
-        row.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
-        if (shade) {
-          for (let c = 1; c <= calHeaders.length; c++) {
-            row.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF3F4F6' } };
-          }
-        }
-        // Next Service: red when due/overdue, amber within 15 days
-        const nextCell = row.getCell(nextCol);
-        nextCell.numFmt = DATE_FMT;
-        nextCell.alignment = { horizontal: 'center', vertical: 'middle' };
-        if (pump.next_service) {
-          const daysTo = Math.round((xlDate(pump.next_service) - xlDate(today)) / 86400000);
-          if (daysTo <= 0)       nextCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
-          else if (daysTo <= 15) nextCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
-          else                   nextCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD1FAE5' } };
-          nextCell.font = { bold: true };
-        }
-      });
-    }
-
-    cal.columns = [
-      { width: 9 }, { width: 24 }, { width: 18 }, { width: 18 }, { width: 14 }, { width: 18 }, { width: 12 }, { width: 12 },
-      ...Array.from({ length: serviceCols }, () => ({ width: 12 })),
-      { width: 22 }, { width: 13 }, { width: 11 },
-    ];
-
-    // ── Sheet 3: Month View — one row per contract ─────────────
-    const ws = wb.addWorksheet('Month View', { views: [{ state: 'frozen', xSplit: 3, ySplit: 3 }] });
-    const gridHeaders = [
-      'Sr. No.', 'Client Name', 'Plant Name', 'Plant Location', 'Client User Name', 'Contact No.',
-      'AMC ID', 'Pumps', 'Visits', ...period.months.map(m => m.label),
-    ];
-    const visitCount = amcs.reduce((n, a) => n + a.visits.length, 0);
-    addTitle(ws, gridHeaders.length, `AMC Visit Calendar — ${period.label}`,
-      `Contracts: ${amcs.length}  |  Visits: ${visitCount}  |  Colours: green Completed · blue Planned · amber Rescheduled · red Pending`);
-    styleHeaderRow(ws.addRow(gridHeaders));
-    const firstMonthCol = gridHeaders.length - 11;
-
-    amcs.forEach((amc, i) => {
-      const months = period.months.map(() => []);
-      for (const v of amc.visits) {
-        const y = parseInt(v.visit_date.slice(0, 4));
-        const m = parseInt(v.visit_date.slice(5, 7));
-        const idx = period.months.findIndex(pm => pm.y === y && pm.m === m);
-        if (idx >= 0) months[idx].push(v);
-      }
-      const row = ws.addRow([
-        i + 1, amc.client_name || '—', amc.plant_name || '—', amc.plant_location || '—',
-        amc.contact_person || '—', amc.contact_phone || '—', amc.id,
-        amc.pumps_count ?? '—', amc.visit_count ?? amc.visits.length,
-        ...months.map(list => list.map(v => `${v.visit_date.slice(8, 10)}/${v.visit_date.slice(5, 7)} — ${v.visit_status}`).join('\n')),
+  [...amcs]
+    .sort((x, y) => (x.end_date < y.end_date ? -1 : x.end_date > y.end_date ? 1 : 0))
+    .forEach((a) => {
+      const pumps    = parseInt(a.pumps_count) || 0;
+      const perPump  = a.per_pump_price != null ? parseFloat(a.per_pump_price) : null;
+      const total    = a.total_price != null ? parseFloat(a.total_price) : (perPump != null ? perPump * pumps : null);
+      const services = parseInt(a.visit_count) || null;
+      const row = reg.addRow([
+        a.register_status,
+        a.days_left,
+        a.client_name || '—',
+        a.plant_name || '—',
+        a.region || '—',
+        a.contact_person || '—',
+        a.po_number || '—',
+        pumps,
+        xlDate(a.start_date),
+        xlDate(a.end_date),
+        services ?? '—',
+        a.nature || '—',
+        a.breakdown_visit_count ?? '—',
+        perPump,
+        total,
+        perPump != null && services ? Math.round((perPump / services) * 100) / 100 : null,
       ]);
-      borderRow(row, gridHeaders.length);
-      months.forEach((list, m) => {
-        if (!list.length) return;
-        const cell = row.getCell(firstMonthCol + m);
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: VISIT_FILL[list[0].visit_status] || 'FFF3F4F6' } };
-        cell.font = { size: 10, bold: true };
-        cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
-      });
+      borderRow(row, regHeaders.length);
+      const st = REGISTER_STATUS[a.register_status];
+      row.getCell(1).font = { bold: true, color: { argb: st.font } };
+      row.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: st.fill } };
+      row.getCell(2).font = { bold: true, color: { argb: st.font } };
+      [9, 10].forEach(c => { row.getCell(c).numFmt = DATE_FMT; });
+      [14, 15, 16].forEach(c => { row.getCell(c).numFmt = MONEY_FMT; });
+      [1, 2, 8, 9, 10, 11, 13].forEach(c => { row.getCell(c).alignment = { horizontal: 'center', vertical: 'middle' }; });
     });
-    ws.columns = [
-      { width: 7 }, { width: 24 }, { width: 18 }, { width: 28 }, { width: 20 }, { width: 14 },
-      { width: 11 }, { width: 8 }, { width: 8 }, ...period.months.map(() => ({ width: 16 })),
-    ];
 
-    // ── Sheet 4: Visit List ───────────────────────────────────
+  reg.columns = [
+    { width: 16 }, { width: 10 }, { width: 24 }, { width: 18 }, { width: 14 }, { width: 20 }, { width: 22 }, { width: 11 },
+    { width: 12 }, { width: 12 }, { width: 11 }, { width: 12 }, { width: 11 }, { width: 12 }, { width: 13 }, { width: 11 },
+  ];
+  reg.autoFilter = { from: { row: 3, column: 1 }, to: { row: 3, column: regHeaders.length } };
+
+  // ── Sheet 2: Calender — one row per pump ──────────────────
+  const maxDone = Math.max(0, ...amcs.flatMap(a => a.pumps.map(p => p.service_dates.length)));
+  const maxPlanned = Math.max(0, ...amcs.map(a => parseInt(a.visit_count) || 0));
+  const serviceCols = Math.min(8, Math.max(4, maxDone, maxPlanned));
+
+  const cal = wb.addWorksheet('Calender', { views: [{ state: 'frozen', xSplit: 3, ySplit: 3 }] });
+  const calHeaders = [
+    'No. of Service', 'Company', 'Plant', 'Users', 'Model', 'SR No.', 'Tenure Start', 'Tenure End',
+    ...Array.from({ length: serviceCols }, (_, i) => `${ordinalLabel(i + 1)} Service`),
+    'Breakdown', 'Next Service', 'AMC ID',
+  ];
+  const firstServiceCol = 9;
+  const nextCol = firstServiceCol + serviceCols + 1;
+  addTitle(cal, calHeaders.length,
+    `AMC Calender — ${period.label}`,
+    `Service dates are the dates each pump was actually serviced. Next Service = last service + interval for the AMC's nature. Generated: ${generated}`);
+  styleHeaderRow(cal.addRow(calHeaders));
+
+  let shade = false;
+  for (const a of amcs) {
+    shade = !shade;
+    // AMC with no pumps registered: one row using its completed visits
+    const pumpRows = a.pumps.length ? a.pumps : [{
+      model_number: '—', serial_number: '—',
+      service_dates: a.visits.filter(v => v.visit_status === 'Completed' && v.category !== 'Breakdown').map(v => v.visit_date),
+      breakdown_dates: a.visits.filter(v => v.category === 'Breakdown').map(v => v.visit_date),
+      next_service: a.next_planned,
+    }];
+
+    pumpRows.forEach((pump, idx) => {
+      const row = cal.addRow([
+        idx === 0 ? (parseInt(a.visit_count) || '—') : '',
+        a.client_name || '—',
+        a.plant_name || '—',
+        a.contact_person || '—',
+        pump.model_number || '—',
+        pump.serial_number || '—',
+        xlDate(a.start_date),
+        xlDate(a.end_date),
+        ...Array.from({ length: serviceCols }, (_, i) => xlDate(pump.service_dates[i])),
+        pump.breakdown_dates.map(d => fmtDate(d)).join(', '),
+        xlDate(pump.next_service),
+        a.id,
+      ]);
+      borderRow(row, calHeaders.length);
+      for (let c = 7; c < firstServiceCol + serviceCols; c++) {
+        row.getCell(c).numFmt = DATE_FMT;
+        row.getCell(c).alignment = { horizontal: 'center', vertical: 'middle' };
+      }
+      row.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
+      if (shade) {
+        for (let c = 1; c <= calHeaders.length; c++) {
+          row.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF3F4F6' } };
+        }
+      }
+      // Next Service: red when due/overdue, amber within 15 days
+      const nextCell = row.getCell(nextCol);
+      nextCell.numFmt = DATE_FMT;
+      nextCell.alignment = { horizontal: 'center', vertical: 'middle' };
+      if (pump.next_service) {
+        const daysTo = Math.round((xlDate(pump.next_service) - xlDate(today)) / 86400000);
+        if (daysTo <= 0)       nextCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+        else if (daysTo <= 15) nextCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+        else                   nextCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD1FAE5' } };
+        nextCell.font = { bold: true };
+      }
+    });
+  }
+
+  cal.columns = [
+    { width: 9 }, { width: 24 }, { width: 18 }, { width: 18 }, { width: 14 }, { width: 18 }, { width: 12 }, { width: 12 },
+    ...Array.from({ length: serviceCols }, () => ({ width: 12 })),
+    { width: 22 }, { width: 13 }, { width: 11 },
+  ];
+
+  if (afterCalender) await afterCalender(wb);
+
+  // ── Sheet 3: Month View — one row per contract ─────────────
+  const ws = wb.addWorksheet('Month View', { views: [{ state: 'frozen', xSplit: 3, ySplit: 3 }] });
+  const gridHeaders = [
+    'Sr. No.', 'Client Name', 'Plant Name', 'Plant Location', 'Client User Name', 'Contact No.',
+    'AMC ID', 'Pumps', 'Visits', ...period.months.map(m => m.label),
+  ];
+  const visitCount = amcs.reduce((n, a) => n + a.visits.length, 0);
+  addTitle(ws, gridHeaders.length, `AMC Visit Calendar — ${period.label}`,
+    `Contracts: ${amcs.length}  |  Visits: ${visitCount}  |  Colours: green Completed · blue Planned · amber Rescheduled · red Pending`);
+  styleHeaderRow(ws.addRow(gridHeaders));
+  const firstMonthCol = gridHeaders.length - 11;
+
+  amcs.forEach((amc, i) => {
+    const months = period.months.map(() => []);
+    for (const v of amc.visits) {
+      const y = parseInt(v.visit_date.slice(0, 4));
+      const m = parseInt(v.visit_date.slice(5, 7));
+      const idx = period.months.findIndex(pm => pm.y === y && pm.m === m);
+      if (idx >= 0) months[idx].push(v);
+    }
+    const row = ws.addRow([
+      i + 1, amc.client_name || '—', amc.plant_name || '—', amc.plant_location || '—',
+      amc.contact_person || '—', amc.contact_phone || '—', amc.id,
+      amc.pumps_count ?? '—', amc.visit_count ?? amc.visits.length,
+      ...months.map(list => list.map(v => `${v.visit_date.slice(8, 10)}/${v.visit_date.slice(5, 7)} — ${v.visit_status}`).join('\n')),
+    ]);
+    borderRow(row, gridHeaders.length);
+    months.forEach((list, m) => {
+      if (!list.length) return;
+      const cell = row.getCell(firstMonthCol + m);
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: VISIT_FILL[list[0].visit_status] || 'FFF3F4F6' } };
+      cell.font = { size: 10, bold: true };
+      cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    });
+  });
+  ws.columns = [
+    { width: 7 }, { width: 24 }, { width: 18 }, { width: 28 }, { width: 20 }, { width: 14 },
+    { width: 11 }, { width: 8 }, { width: 8 }, ...period.months.map(() => ({ width: 16 })),
+  ];
+
+  // ── Sheet 4: Visit List ───────────────────────────────────
+  if (visitList) {
+
     const wl = wb.addWorksheet('Visit List', { views: [{ state: 'frozen', ySplit: 3 }] });
     const listHeaders = [
       'Sr. No.', 'Visit Date', 'Client Name', 'Plant Name', 'Plant Location', 'Client User Name',
@@ -1753,27 +1759,41 @@ const getAmcExcel = async (req, res) => {
       { width: 7 }, { width: 12 }, { width: 24 }, { width: 18 }, { width: 28 }, { width: 20 },
       { width: 10 }, { width: 14 }, { width: 24 }, { width: 13 }, { width: 14 }, { width: 30 }, { width: 13 }, { width: 11 },
     ];
+  }
 
-    // ── Sheet 5: Region — pumps per region ────────────────────
-    const rg = wb.addWorksheet('Region');
-    addTitle(rg, 3, `Pumps by Region — ${period.label}`, `Contracts running in the period`);
-    styleHeaderRow(rg.addRow(['Region', 'No. of Pumps', 'Contracts']));
-    const byRegion = new Map();
-    for (const a of amcs) {
-      const key = a.region || 'Not set';
-      const cur = byRegion.get(key) || { pumps: 0, contracts: 0 };
-      cur.pumps += parseInt(a.pumps_count) || 0;
-      cur.contracts += 1;
-      byRegion.set(key, cur);
-    }
-    const regionRows = [...byRegion.entries()].sort((x, y) => y[1].pumps - x[1].pumps);
-    for (const [region, v] of regionRows) borderRow(rg.addRow([region, v.pumps, v.contracts]), 3);
-    const totalRow = rg.addRow(['Grand Total',
-      regionRows.reduce((n, [, v]) => n + v.pumps, 0),
-      regionRows.reduce((n, [, v]) => n + v.contracts, 0)]);
-    borderRow(totalRow, 3);
-    totalRow.font = { bold: true };
-    rg.columns = [{ width: 22 }, { width: 14 }, { width: 12 }];
+  // ── Sheet 5: Region — pumps per region ────────────────────
+  const rg = wb.addWorksheet('Region');
+  addTitle(rg, 3, `Pumps by Region — ${period.label}`, `Contracts running in the period`);
+  styleHeaderRow(rg.addRow(['Region', 'No. of Pumps', 'Contracts']));
+  const byRegion = new Map();
+  for (const a of amcs) {
+    const key = a.region || 'Not set';
+    const cur = byRegion.get(key) || { pumps: 0, contracts: 0 };
+    cur.pumps += parseInt(a.pumps_count) || 0;
+    cur.contracts += 1;
+    byRegion.set(key, cur);
+  }
+  const regionRows = [...byRegion.entries()].sort((x, y) => y[1].pumps - x[1].pumps);
+  for (const [region, v] of regionRows) borderRow(rg.addRow([region, v.pumps, v.contracts]), 3);
+  const totalRow = rg.addRow(['Grand Total',
+    regionRows.reduce((n, [, v]) => n + v.pumps, 0),
+    regionRows.reduce((n, [, v]) => n + v.contracts, 0)]);
+  borderRow(totalRow, 3);
+  totalRow.font = { bold: true };
+  rg.columns = [{ width: 22 }, { width: 14 }, { width: 12 }];
+};
+
+const getAmcExcel = async (req, res) => {
+  try {
+    const period = resolvePeriod(req.query);
+    const { status, client_id, plant_id } = req.query;
+    const amcs = await loadAmcCalendar({ start: period.start, end: period.end, client_id, plant_id, status });
+
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'VDTI Service Hub';
+    wb.created = new Date();
+
+    await addAmcCalendarSheets(wb, { period, amcs, status });
 
     // ── Send file ─────────────────────────────────────────────
     const tag = period.fy ? `FY${String(period.year).slice(2)}-${String(period.year + 1).slice(2)}` : String(period.year);
@@ -1789,6 +1809,59 @@ const getAmcExcel = async (req, res) => {
   }
 };
 
+// ────────────────────────────────────────────────────────────
+// GET /api/amc/export/full
+//   ?year=2026 &fy=1 (default: current financial year)
+//   &client_id= &plant_id= &status=
+//   &planner_from=YYYY-MM-DD &planner_to=YYYY-MM-DD (default: this week + 6 weeks)
+// One workbook in the office AMC Calendar format:
+//   "26-27" register · Calender (per pump) · Visit Planner ·
+//   Visit Schedule · Month View · Region
+// ────────────────────────────────────────────────────────────
+const getAmcFullExport = async (req, res) => {
+  try {
+    const period = resolvePeriod({ ...req.query, fy: req.query.fy === undefined ? '1' : req.query.fy });
+    const { status, client_id, plant_id, planner_from, planner_to } = req.query;
+    const amcs = await loadAmcCalendar({ start: period.start, end: period.end, client_id, plant_id, status });
+
+    const yy = (y) => String(y).slice(2);
+    const registerSheetName = period.fy ? `${yy(period.year)}-${yy(period.year + 1)}` : `AMC ${period.year}`;
+
+    // Every visit in the period (AMC, service, breakdown …) for the Visit Schedule sheet
+    const visitFilters = {};
+    if (client_id) visitFilters.client_id = client_id;
+    if (plant_id)  visitFilters.plant_id  = plant_id;
+    const visits = await loadVisits({ from: period.start, to: period.end }, visitFilters);
+
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'VDTI Service Hub';
+    wb.created = new Date();
+
+    let plannerError = null;
+    await addAmcCalendarSheets(wb, { period, amcs, status }, {
+      registerSheetName,
+      visitList: false,
+      afterCalender: async (book) => {
+        const out = await addVisitPlannerSheet(book, { from_date: planner_from, to_date: planner_to });
+        if (out.error) plannerError = out.error;
+        addVisitScheduleSheet(book, { label: period.label }, visits);
+      },
+    });
+    if (plannerError) return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR, plannerError);
+
+    const tag = period.fy ? `FY${yy(period.year)}-${yy(period.year + 1)}` : String(period.year);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="AMC_Calendar_${tag}_Full.xlsx"`);
+    await wb.xlsx.write(res);
+    res.end();
+
+  } catch (error) {
+    console.error('AMC full export error:', error);
+    if (!res.headersSent) return Errors.internalError(res);
+  }
+};
+
+
 module.exports = {
   getAmcContracts,
   createAmcContract,
@@ -1798,6 +1871,7 @@ module.exports = {
   deleteAmcContract,
   sendAmcEmail,
   getAmcExcel,
+  getAmcFullExport,
   getAmcCalendar,
   syncAllAmcVisits,
   // Email builders exported so amcExpiryJob can use them
