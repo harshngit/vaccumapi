@@ -30,6 +30,26 @@ const VISIT_COLUMNS = `
 
 const trimOrNull = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 
+// ─── Helper: record which AMC pumps were serviced on a visit ──
+// pumpIds = null → all pumps of the job's AMC. Replaces any earlier record.
+// servicedOn defaults to the visit date (or today when the visit is later).
+const recordServicedPumps = async (db, job, pumpIds = null, servicedOn = null) => {
+  if (!job.amc_id) return 0;
+  const { rows: amcPumps } = await db.query('SELECT id FROM amc_pumps WHERE amc_id = $1', [job.amc_id]);
+  const valid = new Set(amcPumps.map(p => p.id));
+  const ids = (pumpIds === null ? [...valid] : pumpIds.map(Number)).filter(id => valid.has(id));
+
+  await db.query('DELETE FROM job_pumps WHERE job_id = $1', [job.id]);
+  for (const pumpId of ids) {
+    await db.query(
+      `INSERT INTO job_pumps (job_id, pump_id, serviced_on)
+       VALUES ($1, $2, COALESCE($3::date, LEAST(COALESCE($4::date, CURRENT_DATE), CURRENT_DATE)))`,
+      [job.id, pumpId, servicedOn || null, ymd(job.scheduled_date || job.start_date) || null]
+    );
+  }
+  return ids.length;
+};
+
 // ────────────────────────────────────────────────────────────
 // GET /api/jobs
 // ────────────────────────────────────────────────────────────
@@ -426,6 +446,19 @@ const getJobById = async (req, res) => {
     job.images  = images.rows;
     job.reports = reports.rows;
 
+    // AMC pumps on this visit's contract, and which of them were serviced
+    if (job.amc_id) {
+      const [pumpsRes, servicedRes] = await Promise.all([
+        pool.query('SELECT id, serial_number, model_number FROM amc_pumps WHERE amc_id = $1 ORDER BY id', [job.amc_id]),
+        pool.query('SELECT pump_id, serviced_on FROM job_pumps WHERE job_id = $1', [id]),
+      ]);
+      job.amc_pumps      = pumpsRes.rows;
+      job.serviced_pumps = servicedRes.rows.map(r => ({ pump_id: r.pump_id, serviced_on: ymd(r.serviced_on) }));
+    } else {
+      job.amc_pumps      = [];
+      job.serviced_pumps = [];
+    }
+
     return res.status(200).json({ success: true, data: job });
 
   } catch (error) {
@@ -670,7 +703,10 @@ const updateJobStatus = async (req, res) => {
         'Cannot close a job that has no assigned technician.');
     }
 
-    const { cancel_reason } = req.body;
+    const { cancel_reason, pump_ids } = req.body;
+    if (pump_ids !== undefined && !Array.isArray(pump_ids)) {
+      return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR, 'pump_ids must be an array of pump IDs.', { field: 'pump_ids' });
+    }
 
     await dbClient.query('BEGIN');
 
@@ -692,6 +728,11 @@ const updateJobStatus = async (req, res) => {
         `UPDATE technicians SET jobs_completed = jobs_completed + 1 WHERE id = $1`,
         [job.technician_id]
       );
+    }
+
+    // AMC visit closed — record the pumps serviced (all of the AMC's pumps when not specified)
+    if (status === 'Closed' && job.amc_id) {
+      await recordServicedPumps(dbClient, job, pump_ids === undefined ? null : pump_ids);
     }
 
     await dbClient.query('COMMIT');
@@ -736,6 +777,50 @@ const updateJobStatus = async (req, res) => {
   } catch (error) {
     await dbClient.query('ROLLBACK');
     console.error('Update job status error:', error);
+    return Errors.internalError(res);
+  } finally {
+    dbClient.release();
+  }
+};
+
+// ────────────────────────────────────────────────────────────
+// PUT /api/jobs/:id/pumps
+// Correct which AMC pumps were serviced on a visit (and when).
+// Body: { pump_ids: [1, 2], serviced_on?: "YYYY-MM-DD" }
+// ────────────────────────────────────────────────────────────
+const updateServicedPumps = async (req, res) => {
+  const dbClient = await pool.connect();
+  try {
+    const { id } = req.params;
+    const { pump_ids, serviced_on } = req.body;
+
+    if (!Array.isArray(pump_ids)) {
+      return sendError(res, 400, ERROR_CODES.MISSING_REQUIRED_FIELDS, 'pump_ids (array) is required.', { field: 'pump_ids' });
+    }
+    if (serviced_on && !/^\d{4}-\d{2}-\d{2}$/.test(serviced_on)) {
+      return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR, 'serviced_on must be in YYYY-MM-DD format.', { field: 'serviced_on' });
+    }
+
+    const existCheck = await dbClient.query('SELECT * FROM jobs WHERE id = $1', [id]);
+    if (existCheck.rows.length === 0) return Errors.jobNotFound(res);
+    const job = existCheck.rows[0];
+    if (!job.amc_id) {
+      return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR, 'This visit is not linked to an AMC contract.');
+    }
+
+    await dbClient.query('BEGIN');
+    const count = await recordServicedPumps(dbClient, job, pump_ids, serviced_on || null);
+    await dbClient.query('COMMIT');
+
+    const servicedRes = await pool.query('SELECT pump_id, serviced_on FROM job_pumps WHERE job_id = $1', [id]);
+    return res.status(200).json({
+      success: true,
+      message: `${count} pump(s) recorded as serviced on ${id}.`,
+      data: servicedRes.rows.map(r => ({ pump_id: r.pump_id, serviced_on: ymd(r.serviced_on) })),
+    });
+  } catch (error) {
+    await dbClient.query('ROLLBACK').catch(() => {});
+    console.error('Update serviced pumps error:', error);
     return Errors.internalError(res);
   } finally {
     dbClient.release();
@@ -964,6 +1049,7 @@ module.exports = {
   getJobById,
   updateJob,
   updateJobStatus,
+  updateServicedPumps,
   deleteJob,
   addJobImage,
   deleteJobImage,

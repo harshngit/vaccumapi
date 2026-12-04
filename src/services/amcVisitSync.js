@@ -1,15 +1,15 @@
 // ============================================================
 // src/services/amcVisitSync.js
-// Keeps the AMC calendar (amc_contracts.service_date_1..6) and the
+// Keeps the AMC calendar (amc_contracts.service_date_1..8) and the
 // Visit Schedule (jobs with amc_id + amc_visit_no) in step.
 //
 //   AMC calendar  ──syncAmcVisits──▶  planned visit jobs
 //   visit job date ──syncServiceDateFromJob──▶ AMC calendar date
 // ============================================================
 
-const { generateJobId } = require('../utils/visits');
+const { generateJobId, MAX_SERVICES } = require('../utils/visits');
 
-const MAX_VISITS = 6;
+const MAX_VISITS = MAX_SERVICES;
 
 const pad = (n) => String(n).padStart(2, '0');
 const ymd = (d) => {

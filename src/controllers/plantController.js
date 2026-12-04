@@ -12,7 +12,7 @@ const { logActivity } = require('./activityController');
 
 const PLANT_COLUMNS = `
   p.id, p.client_id, c.name AS client_name,
-  p.plant_name, p.location, p.contact_person, p.contact_phone, p.contact_email,
+  p.plant_name, p.location, p.region, p.contact_person, p.contact_phone, p.contact_email,
   (SELECT COUNT(*)::int FROM amc_contracts a WHERE a.plant_id = p.id) AS amc_count,
   p.created_at, p.updated_at`;
 
@@ -77,7 +77,7 @@ const validatePlant = (res, { plant_name, location, contact_person, contact_emai
 // ────────────────────────────────────────────────────────────
 const createPlant = async (req, res) => {
   try {
-    const { client_id, plant_name, location, contact_person, contact_phone, contact_email } = req.body;
+    const { client_id, plant_name, location, region, contact_person, contact_phone, contact_email } = req.body;
     if (!client_id) {
       return sendError(res, 400, ERROR_CODES.MISSING_REQUIRED_FIELDS,
         'Please fill in all required fields: client_id.', { missing_fields: ['client_id'] });
@@ -97,9 +97,9 @@ const createPlant = async (req, res) => {
     }
 
     const ins = await pool.query(
-      `INSERT INTO client_plants (client_id, plant_name, location, contact_person, contact_phone, contact_email)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-      [client_id, plant_name.trim(), location.trim(), contact_person.trim(),
+      `INSERT INTO client_plants (client_id, plant_name, location, region, contact_person, contact_phone, contact_email)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+      [client_id, plant_name.trim(), location.trim(), trimOrNull(region), contact_person.trim(),
        trimOrNull(contact_phone), trimOrNull(contact_email)]
     );
     const result = await pool.query(
@@ -137,6 +137,7 @@ const updatePlant = async (req, res) => {
     const next = {
       plant_name:     pick('plant_name'),
       location:       pick('location'),
+      region:         pick('region'),
       contact_person: pick('contact_person'),
       contact_phone:  pick('contact_phone'),
       contact_email:  pick('contact_email'),
@@ -156,9 +157,9 @@ const updatePlant = async (req, res) => {
     await dbClient.query('BEGIN');
     await dbClient.query(
       `UPDATE client_plants
-       SET plant_name = $1, location = $2, contact_person = $3, contact_phone = $4, contact_email = $5
+       SET plant_name = $1, location = $2, contact_person = $3, contact_phone = $4, contact_email = $5, region = $7
        WHERE id = $6`,
-      [next.plant_name, next.location, next.contact_person, next.contact_phone, next.contact_email, id]
+      [next.plant_name, next.location, next.contact_person, next.contact_phone, next.contact_email, id, next.region]
     );
     await dbClient.query(
       `UPDATE jobs

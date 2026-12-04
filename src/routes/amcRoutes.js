@@ -89,6 +89,7 @@ router.get('/export/excel', protect, authorize('admin', 'manager'), getAmcExcel)
  *     security: [{ bearerAuth: [] }]
  *     parameters:
  *       - { in: query, name: year,      schema: { type: integer, example: 2026 } }
+ *       - { in: query, name: fy,        schema: { type: string, example: "1" }, description: "1 = financial year Apr(year)–Mar(year+1); default calendar year" }
  *       - { in: query, name: client_id, schema: { type: integer } }
  *       - { in: query, name: plant_id,  schema: { type: integer } }
  *       - { in: query, name: status,    schema: { type: string, enum: [Active, Expiring Soon, Expired] } }

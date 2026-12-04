@@ -11,6 +11,7 @@ const {
   getJobById,
   updateJob,
   updateJobStatus,
+  updateServicedPumps,
   deleteJob,
   addJobImage,
   deleteJobImage,
@@ -364,6 +365,36 @@ router.put('/:id', protect, authorize('admin', 'manager', 'engineer'), updateJob
  *         description: Job not found
  */
 router.patch('/:id/status', protect, updateJobStatus);
+
+/**
+ * @swagger
+ * /api/jobs/{id}/pumps:
+ *   put:
+ *     summary: Set which AMC pumps were serviced on a visit (gives each pump its own service dates)
+ *     description: |
+ *       Closing an AMC visit (PATCH /status with status Closed) records pumps automatically —
+ *       the pump_ids sent with it, or all of the AMC's pumps. Use this to correct the record later.
+ *     tags: [Jobs]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string, example: JOB-0012 }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [pump_ids]
+ *             properties:
+ *               pump_ids:    { type: array, items: { type: integer }, example: [3, 4] }
+ *               serviced_on: { type: string, format: date, example: "2026-12-04" }
+ *     responses:
+ *       200: { description: Pumps recorded }
+ */
+router.put('/:id/pumps', protect, authorize('admin', 'manager', 'engineer'), updateServicedPumps);
 
 // ────────────────────────────────────────────────────────────
 

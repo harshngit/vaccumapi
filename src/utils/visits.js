@@ -31,7 +31,35 @@ const generateJobId = async (client) => {
   return `JOB-${String(lastNum + 1).padStart(4, '0')}`;
 };
 
+// ─── AMC service frequency ("Nature") ────────────────────────
+const MAX_SERVICES = 8;
+const NATURES = ['Monthly', 'Bimonthly', 'Quarterly', 'Semester', 'Annually'];
+const NATURE_MONTHS = { Monthly: 1, Bimonthly: 2, Quarterly: 3, Semester: 6, Annually: 12 };
+
+const isValidNature = (n) => NATURES.includes(n);
+
+// Default nature for a number of services per year
+const natureFromVisitCount = (count) => {
+  const n = parseInt(count);
+  if (!n) return null;
+  if (n >= 12) return 'Monthly';
+  if (n >= 6)  return 'Bimonthly';
+  if (n >= 3)  return 'Quarterly';
+  if (n === 2) return 'Semester';
+  return 'Annually';
+};
+
+// Months between services: from nature, else from the visit count
+const serviceIntervalMonths = (nature, visitCount) =>
+  NATURE_MONTHS[nature] || (parseInt(visitCount) ? Math.max(1, Math.round(12 / parseInt(visitCount))) : 3);
+
 module.exports = {
+  MAX_SERVICES,
+  NATURES,
+  NATURE_MONTHS,
+  isValidNature,
+  natureFromVisitCount,
+  serviceIntervalMonths,
   VISIT_STATUSES,
   isValidVisitStatus,
   VISIT_DATE_SQL,

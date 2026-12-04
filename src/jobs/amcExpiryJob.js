@@ -188,7 +188,7 @@ const runServiceDateReminderCheck = async () => {
 const runNumberedServiceDateReminderCheck = async () => {
   console.log('[AMC Cron] Running service_date_1..6 reminder check…');
   try {
-    const unionParts = [1, 2, 3, 4, 5, 6].map(n => `
+    const unionParts = [1, 2, 3, 4, 5, 6, 7, 8].map(n => `
       SELECT
         a.id, a.title, a.po_number, a.plant_name,
         a.service_date_${n} AS next_service_date, ${n} AS service_number,
@@ -337,7 +337,7 @@ const runVisitReminderCheck = async () => {
   console.log('[AMC Cron] Running 30/15/7-day visit reminder check…');
   try {
     // Build UNION for next_service_date + service_date_1..6
-    const dateFields = ['next_service_date', ...Array.from({ length: 6 }, (_, i) => `service_date_${i + 1}`)];
+    const dateFields = ['next_service_date', ...Array.from({ length: 8 }, (_, i) => `service_date_${i + 1}`)];
     const unionParts = dateFields.map(field => `
       SELECT
         a.id, a.title, a.po_number, a.plant_name,

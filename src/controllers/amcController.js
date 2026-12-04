@@ -13,7 +13,9 @@ const { sendWhatsAppTemplateMessage, formatWhatsAppNumber } = require('./whatsap
 const { sendNotification } = require('./emailController');
 const { isValidEmail } = require('../utils/validators');
 const { syncAmcVisits } = require('../services/amcVisitSync');
-const { VISIT_DATE_SQL, VISIT_STATUS_SQL } = require('../utils/visits');
+const {
+  VISIT_DATE_SQL, VISIT_STATUS_SQL, NATURES, isValidNature, natureFromVisitCount, serviceIntervalMonths,
+} = require('../utils/visits');
 
 // ─── Helper: compute AMC status from dates ───────────────────
 const computeAmcStatus = (endDate, reminderDays) => {
@@ -45,7 +47,81 @@ const formatDate = (d) => d
 const SERVICE_DATE_FIELDS = [
   'service_date_1', 'service_date_2', 'service_date_3',
   'service_date_4', 'service_date_5', 'service_date_6',
+  'service_date_7', 'service_date_8',
 ];
+
+// ─── Helper: per-pump service history ─────────────────────────
+// For the given AMC ids returns Map(pump_id → { service_dates, breakdown_dates })
+// built from job_pumps (pumps ticked when a visit was closed).
+const loadPumpHistory = async (db, amcIds) => {
+  const history = new Map();
+  if (!amcIds.length) return history;
+  const { rows } = await db.query(
+    `SELECT jp.pump_id, jp.serviced_on, j.category, j.id AS job_id
+     FROM job_pumps jp
+     JOIN amc_pumps ap ON ap.id = jp.pump_id
+     JOIN jobs j       ON j.id  = jp.job_id
+     WHERE ap.amc_id = ANY($1) AND j.status::text <> 'Cancelled'
+     ORDER BY jp.serviced_on ASC, j.id ASC`,
+    [amcIds]
+  );
+  for (const row of rows) {
+    if (!history.has(row.pump_id)) history.set(row.pump_id, { service_dates: [], breakdown_dates: [] });
+    const h = history.get(row.pump_id);
+    const d = ymdLocal(row.serviced_on);
+    if (row.category === 'Breakdown') h.breakdown_dates.push(d);
+    else h.service_dates.push(d);
+  }
+  return history;
+};
+
+const pad2 = (n) => String(n).padStart(2, '0');
+const ymdLocal = (d) => {
+  if (!d) return null;
+  if (typeof d === 'string') return d.slice(0, 10);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+};
+const addMonths = (ymd, months) => {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(y, m - 1 + months, 1);
+  const last = new Date(dt.getFullYear(), dt.getMonth() + 1, 0).getDate();
+  dt.setDate(Math.min(d, last));
+  return ymdLocal(dt);
+};
+
+// Next service for a pump: last service + interval (from nature);
+// with no service yet, the AMC's next planned visit, else start + interval.
+const nextPumpService = (amc, history, nextPlanned) => {
+  const months = serviceIntervalMonths(amc.nature, amc.visit_count);
+  const last = history?.service_dates?.[history.service_dates.length - 1];
+  if (last) return addMonths(last, months);
+  if (nextPlanned) return nextPlanned;
+  return amc.start_date ? addMonths(ymdLocal(amc.start_date), months) : null;
+};
+
+// Attach service history + next service to each pump of one AMC
+const attachPumpHistory = async (db, amc) => {
+  const [history, planned] = await Promise.all([
+    loadPumpHistory(db, [amc.id]),
+    db.query(
+      `SELECT MIN(${VISIT_DATE_SQL}) AS d FROM jobs j
+       WHERE j.amc_id = $1 AND j.status::text NOT IN ('Closed', 'Cancelled') AND ${VISIT_DATE_SQL} >= CURRENT_DATE`,
+      [amc.id]
+    ),
+  ]);
+  const nextPlanned = ymdLocal(planned.rows[0]?.d);
+  amc.pumps = (amc.pumps || []).map(pump => {
+    const h = history.get(pump.id) || { service_dates: [], breakdown_dates: [] };
+    return { ...pump, ...h, next_service: nextPumpService(amc, h, nextPlanned) };
+  });
+};
+
+// Validate / default the AMC nature
+const resolveNature = (nature, visitCount) => {
+  if (nature === undefined || nature === null || nature === '') return { nature: natureFromVisitCount(visitCount) };
+  if (!isValidNature(nature)) return { error: `Invalid nature. Allowed: ${NATURES.join(', ')}.` };
+  return { nature };
+};
 
 // ─── Helper: validate service_date_1..6 against visit_count ──
 // If visit_count is N, service_date_1 through service_date_N must all be present.
@@ -97,7 +173,8 @@ const AMC_PLANT_COLUMNS = `
          p.location AS plant_location,
          COALESCE(p.contact_person, c.contact_person) AS contact_person,
          COALESCE(p.contact_phone,  c.phone)          AS contact_phone,
-         COALESCE(p.contact_email,  c.email)          AS contact_email,`;
+         COALESCE(p.contact_email,  c.email)          AS contact_email,
+         p.region,`;
 
 // ─── Email: AMC Contract Details (manual send) ────────────────
 const buildAmcContractEmail = (contract) => `
@@ -515,6 +592,7 @@ const getAmcContracts = async (req, res) => {
          a.last_service_date, a.breakdown_visit_count,
          a.service_date_1, a.service_date_2, a.service_date_3,
          a.service_date_4, a.service_date_5, a.service_date_6,
+         a.service_date_7, a.service_date_8, a.nature,
          (a.end_date - CURRENT_DATE) AS days_left,
          a.created_by_user_id,
          NULLIF(TRIM(CONCAT(u.first_name, ' ', u.last_name)), '') AS created_by_name,
@@ -565,8 +643,12 @@ const createAmcContract = async (req, res) => {
       last_service_date, breakdown_visit_count,
       service_date_1, service_date_2, service_date_3,
       service_date_4, service_date_5, service_date_6,
+      service_date_7, service_date_8, nature,
     } = req.body;
-    const serviceDates = { service_date_1, service_date_2, service_date_3, service_date_4, service_date_5, service_date_6 };
+    const serviceDates = {
+      service_date_1, service_date_2, service_date_3, service_date_4,
+      service_date_5, service_date_6, service_date_7, service_date_8,
+    };
 
     const missing = [];
     if (!client_id)  missing.push('client_id');
@@ -601,6 +683,9 @@ const createAmcContract = async (req, res) => {
           { missing_fields: serviceDateCheck.missing });
       }
     }
+
+    const natureRes = resolveNature(nature, visit_count);
+    if (natureRes.error) return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR, natureRes.error, { field: 'nature' });
 
     // ── Validate po_number uniqueness if provided ─────────────
     if (po_number) {
@@ -642,8 +727,9 @@ const createAmcContract = async (req, res) => {
           last_service_date,
           service_date_1, service_date_2, service_date_3,
           service_date_4, service_date_5, service_date_6,
-          breakdown_visit_count, plant_id, plant_name)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
+          breakdown_visit_count, plant_id, plant_name,
+          service_date_7, service_date_8, nature)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)
        RETURNING *`,
       [
         amcId, client_id, title.trim(), start_date, end_date,
@@ -660,6 +746,7 @@ const createAmcContract = async (req, res) => {
         service_date_4 || null, service_date_5 || null, service_date_6 || null,
         breakdown_visit_count !== undefined && breakdown_visit_count !== null && breakdown_visit_count !== '' ? parseInt(breakdown_visit_count) : null,
         plant ? plant.id : null, plant ? plant.plant_name : null,
+        service_date_7 || null, service_date_8 || null, natureRes.nature,
       ]
     );
 
@@ -801,6 +888,7 @@ const getAmcById = async (req, res) => {
          a.last_service_date, a.breakdown_visit_count,
          a.service_date_1, a.service_date_2, a.service_date_3,
          a.service_date_4, a.service_date_5, a.service_date_6,
+         a.service_date_7, a.service_date_8, a.nature,
          (a.end_date - CURRENT_DATE) AS days_left,
          a.created_by_user_id,
          NULLIF(TRIM(CONCAT(u.first_name, ' ', u.last_name)), '') AS created_by_name,
@@ -824,6 +912,7 @@ const getAmcById = async (req, res) => {
     ]);
     contract.services = svc.rows.map(r => r.service_name);
     contract.pumps    = pumpsRes.rows;
+    await attachPumpHistory(pool, contract);
 
     return res.status(200).json({ success: true, data: contract });
 
@@ -922,6 +1011,7 @@ const updateAmcContract = async (req, res) => {
       last_service_date, breakdown_visit_count,
       service_date_1, service_date_2, service_date_3,
       service_date_4, service_date_5, service_date_6,
+      service_date_7, service_date_8, nature,
     } = req.body;
 
     const newTitle           = title                ? title.trim()               : cur.title;
@@ -946,6 +1036,13 @@ const updateAmcContract = async (req, res) => {
     const newServiceDate4 = service_date_4 !== undefined ? (service_date_4 || null) : cur.service_date_4;
     const newServiceDate5 = service_date_5 !== undefined ? (service_date_5 || null) : cur.service_date_5;
     const newServiceDate6 = service_date_6 !== undefined ? (service_date_6 || null) : cur.service_date_6;
+    const newServiceDate7 = service_date_7 !== undefined ? (service_date_7 || null) : cur.service_date_7;
+    const newServiceDate8 = service_date_8 !== undefined ? (service_date_8 || null) : cur.service_date_8;
+
+    const natureRes = nature !== undefined
+      ? resolveNature(nature, newVisitCount)
+      : { nature: cur.nature || natureFromVisitCount(newVisitCount) };
+    if (natureRes.error) return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR, natureRes.error, { field: 'nature' });
 
     if (newReminderDays < 1 || newReminderDays > 365) {
       return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR,
@@ -956,6 +1053,7 @@ const updateAmcContract = async (req, res) => {
       const serviceDateCheck = validateServiceDates(newVisitCount, {
         service_date_1: newServiceDate1, service_date_2: newServiceDate2, service_date_3: newServiceDate3,
         service_date_4: newServiceDate4, service_date_5: newServiceDate5, service_date_6: newServiceDate6,
+        service_date_7: newServiceDate7, service_date_8: newServiceDate8,
       });
       if (serviceDateCheck) {
         if (serviceDateCheck.error) {
@@ -1005,7 +1103,8 @@ const updateAmcContract = async (req, res) => {
            total_price=$11, gst_percent=$12, last_service_date=$13,
            service_date_1=$14, service_date_2=$15, service_date_3=$16,
            service_date_4=$17, service_date_5=$18, service_date_6=$19,
-           breakdown_visit_count=$20, plant_name=$21, plant_id=$22
+           breakdown_visit_count=$20, plant_name=$21, plant_id=$22,
+           service_date_7=$24, service_date_8=$25, nature=$26
        WHERE id=$23
        RETURNING *`,
       [newTitle, newEndDate, newValue, newStatus,
@@ -1015,7 +1114,7 @@ const updateAmcContract = async (req, res) => {
        newServiceDate1, newServiceDate2, newServiceDate3,
        newServiceDate4, newServiceDate5, newServiceDate6,
        newBreakdownVisitCount, newPlantName, newPlantId,
-       id]
+       id, newServiceDate7, newServiceDate8, natureRes.nature]
     );
 
     if (Array.isArray(services)) {
@@ -1029,14 +1128,36 @@ const updateAmcContract = async (req, res) => {
     }
 
     if (Array.isArray(pumps)) {
-      await dbClient.query('DELETE FROM amc_pumps WHERE amc_id = $1', [id]);
+      // Update pumps in place (matched by id, else serial number) so the
+      // service history recorded against them is kept.
+      const existingPumps = (await dbClient.query(
+        'SELECT id, serial_number FROM amc_pumps WHERE amc_id = $1', [id]
+      )).rows;
+      const keep = new Set();
       for (const pump of pumps) {
         if (!pump.serial_number || !pump.model_number) continue;
-        await dbClient.query(
-          'INSERT INTO amc_pumps (amc_id, serial_number, model_number) VALUES ($1, $2, $3)',
-          [id, pump.serial_number.trim(), pump.model_number.trim()]
-        );
+        const serial = pump.serial_number.trim();
+        const match = existingPumps.find(e => !keep.has(e.id) && (
+          (pump.id && e.id === Number(pump.id)) || e.serial_number.trim().toLowerCase() === serial.toLowerCase()
+        ));
+        if (match) {
+          await dbClient.query(
+            'UPDATE amc_pumps SET serial_number = $1, model_number = $2 WHERE id = $3',
+            [serial, pump.model_number.trim(), match.id]
+          );
+          keep.add(match.id);
+        } else {
+          const ins = await dbClient.query(
+            'INSERT INTO amc_pumps (amc_id, serial_number, model_number) VALUES ($1, $2, $3) RETURNING id',
+            [id, serial, pump.model_number.trim()]
+          );
+          keep.add(ins.rows[0].id);
+        }
       }
+      await dbClient.query(
+        'DELETE FROM amc_pumps WHERE amc_id = $1 AND NOT (id = ANY($2::int[]))',
+        [id, [...keep]]
+      );
     }
 
     // AMC calendar → move / add / remove planned visits on the Visit Schedule
@@ -1119,23 +1240,35 @@ const deleteAmcContract = async (req, res) => {
 
 // ────────────────────────────────────────────────────────────
 // AMC Calendar — shared loader for the calendar page and its Excel export
-// Contracts that run during `year`, each with its visits in that year.
-// Visits come from the Visit Schedule (jobs linked to the AMC); calendar
-// dates that have no visit job yet are included with unsynced: true.
+// Contracts that run during the period, each with its visits in that
+// period and its pumps (with per-pump service history). Calendar dates
+// that have no visit job yet are included with unsynced: true.
 // ────────────────────────────────────────────────────────────
 const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const toYmd = ymdLocal;
 
-const pad2 = (n) => String(n).padStart(2, '0');
-const toYmd = (d) => {
-  if (!d) return null;
-  if (typeof d === 'string') return d.slice(0, 10);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+// Period: calendar year (Jan–Dec) or financial year (Apr–Mar) with ?fy=1
+const resolvePeriod = (q) => {
+  const fy  = q.fy === '1' || q.fy === 'true' || q.fy === true;
+  const now = new Date();
+  const defaultYear = fy ? (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1) : now.getFullYear();
+  const year = parseInt(q.year) || defaultYear;
+  const startMonth = fy ? 4 : 1;
+  const months = Array.from({ length: 12 }, (_, i) => {
+    const m = ((startMonth - 1 + i) % 12) + 1;
+    const y = year + (startMonth - 1 + i >= 12 ? 1 : 0);
+    return { y, m, label: `${MONTH_SHORT[m - 1]} ${String(y).slice(2)}` };
+  });
+  return {
+    fy, year, months,
+    start: fy ? `${year}-04-01` : `${year}-01-01`,
+    end:   fy ? `${year + 1}-03-31` : `${year}-12-31`,
+    label: fy ? `FY ${String(year).slice(2)}-${String(year + 1).slice(2)}` : String(year),
+  };
 };
 
-const loadAmcCalendar = async ({ year, client_id, plant_id, status }) => {
-  const yearStart = `${year}-01-01`;
-  const yearEnd   = `${year}-12-31`;
-  const values     = [yearStart, yearEnd];
+const loadAmcCalendar = async ({ start, end, client_id, plant_id, status }) => {
+  const values     = [start, end];
   const conditions = ['a.start_date <= $2::date', 'a.end_date >= $1::date'];
 
   if (status)    { values.push(status);              conditions.push(`a.status = $${values.length}`); }
@@ -1145,10 +1278,12 @@ const loadAmcCalendar = async ({ year, client_id, plant_id, status }) => {
   const amcRes = await pool.query(
     `SELECT
        a.id, a.client_id, c.name AS client_name, a.title, a.status,
-       a.start_date, a.end_date, a.visit_count,${AMC_PLANT_COLUMNS}
-       COALESCE(a.pumps_count, (SELECT COUNT(*)::int FROM amc_pumps ap WHERE ap.amc_id = a.id)) AS pumps_count,
-       a.service_date_1, a.service_date_2, a.service_date_3,
-       a.service_date_4, a.service_date_5, a.service_date_6
+       a.start_date, a.end_date, a.visit_count, a.nature, a.po_number,
+       a.per_pump_price, a.total_price, a.breakdown_visit_count, a.renewal_reminder_days,
+       (a.end_date - CURRENT_DATE) AS days_left,${AMC_PLANT_COLUMNS}
+       a.pumps_count AS pumps_count_set,
+       a.service_date_1, a.service_date_2, a.service_date_3, a.service_date_4,
+       a.service_date_5, a.service_date_6, a.service_date_7, a.service_date_8
      FROM amc_contracts a
      LEFT JOIN clients c       ON c.id = a.client_id
      LEFT JOIN client_plants p ON p.id = a.plant_id
@@ -1158,44 +1293,61 @@ const loadAmcCalendar = async ({ year, client_id, plant_id, status }) => {
   );
   const amcs = amcRes.rows;
   if (!amcs.length) return amcs;
+  const ids = amcs.map(a => a.id);
 
-  const visitRes = await pool.query(
-    `SELECT
-       j.id, j.amc_id, j.amc_visit_no, j.status, j.category, j.remarks,
-       j.contact_person, j.plant_location,
-       ${VISIT_DATE_SQL}   AS visit_date,
-       ${VISIT_STATUS_SQL} AS visit_status,
-       (
-         SELECT string_agg(t.name, ', ' ORDER BY jt.assigned_at)
-         FROM job_technicians jt
-         JOIN technicians t ON t.id = jt.technician_id
-         WHERE jt.job_id = j.id
-       ) AS technician_names,
-       EXISTS (SELECT 1 FROM reports r WHERE r.job_id = j.id) AS has_report
-     FROM jobs j
-     WHERE j.amc_id = ANY($1)
-       AND j.status::text <> 'Cancelled'
-       AND ${VISIT_DATE_SQL} BETWEEN $2::date AND $3::date
-     ORDER BY ${VISIT_DATE_SQL} ASC, j.id ASC`,
-    [amcs.map(a => a.id), yearStart, yearEnd]
-  );
+  const [visitRes, pumpRes, nextRes, history] = await Promise.all([
+    pool.query(
+      `SELECT
+         j.id, j.amc_id, j.amc_visit_no, j.status, j.category, j.remarks,
+         j.contact_person, j.plant_location,
+         ${VISIT_DATE_SQL}   AS visit_date,
+         ${VISIT_STATUS_SQL} AS visit_status,
+         (
+           SELECT string_agg(t.name, ', ' ORDER BY jt.assigned_at)
+           FROM job_technicians jt
+           JOIN technicians t ON t.id = jt.technician_id
+           WHERE jt.job_id = j.id
+         ) AS technician_names,
+         EXISTS (SELECT 1 FROM reports r WHERE r.job_id = j.id) AS has_report
+       FROM jobs j
+       WHERE j.amc_id = ANY($1)
+         AND j.status::text <> 'Cancelled'
+         AND ${VISIT_DATE_SQL} BETWEEN $2::date AND $3::date
+       ORDER BY ${VISIT_DATE_SQL} ASC, j.id ASC`,
+      [ids, start, end]
+    ),
+    pool.query(
+      'SELECT id, amc_id, serial_number, model_number FROM amc_pumps WHERE amc_id = ANY($1) ORDER BY amc_id, id',
+      [ids]
+    ),
+    pool.query(
+      `SELECT j.amc_id, MIN(${VISIT_DATE_SQL}) AS d FROM jobs j
+       WHERE j.amc_id = ANY($1) AND j.status::text NOT IN ('Closed', 'Cancelled') AND ${VISIT_DATE_SQL} >= CURRENT_DATE
+       GROUP BY j.amc_id`,
+      [ids]
+    ),
+    loadPumpHistory(pool, ids),
+  ]);
 
-  const byAmc = {};
+  const visitsByAmc = {};
   for (const v of visitRes.rows) {
     v.visit_date = toYmd(v.visit_date);
-    (byAmc[v.amc_id] = byAmc[v.amc_id] || []).push(v);
+    (visitsByAmc[v.amc_id] = visitsByAmc[v.amc_id] || []).push(v);
   }
+  const pumpsByAmc = {};
+  for (const pump of pumpRes.rows) (pumpsByAmc[pump.amc_id] = pumpsByAmc[pump.amc_id] || []).push(pump);
+  const nextPlannedByAmc = Object.fromEntries(nextRes.rows.map(r => [r.amc_id, toYmd(r.d)]));
 
   const today = toYmd(new Date());
   for (const amc of amcs) {
-    const visits = byAmc[amc.id] || [];
+    const visits = visitsByAmc[amc.id] || [];
     const linkedNos = new Set(visits.map(v => v.amc_visit_no).filter(Boolean));
-    const total = Math.min(parseInt(amc.visit_count) || 6, 6);
+    const total = Math.min(parseInt(amc.visit_count) || SERVICE_DATE_FIELDS.length, SERVICE_DATE_FIELDS.length);
 
     // Calendar dates not yet on the Visit Schedule
     for (let no = 1; no <= total; no++) {
       const date = toYmd(amc[`service_date_${no}`]);
-      if (!date || linkedNos.has(no) || date < yearStart || date > yearEnd) continue;
+      if (!date || linkedNos.has(no) || date < start || date > end) continue;
       visits.push({
         id: null, amc_id: amc.id, amc_visit_no: no, status: null, category: 'AMC Visit',
         visit_date: date, visit_status: date < today ? 'Pending' : 'Planned',
@@ -1206,23 +1358,35 @@ const loadAmcCalendar = async ({ year, client_id, plant_id, status }) => {
     }
     visits.sort((x, y) => (x.visit_date < y.visit_date ? -1 : x.visit_date > y.visit_date ? 1 : 0));
 
-    for (let i = 1; i <= 6; i++) delete amc[`service_date_${i}`];
-    amc.start_date = toYmd(amc.start_date);
-    amc.end_date   = toYmd(amc.end_date);
-    amc.visits     = visits;
+    SERVICE_DATE_FIELDS.forEach(f => delete amc[f]);
+    amc.start_date  = toYmd(amc.start_date);
+    amc.end_date    = toYmd(amc.end_date);
+    amc.days_left   = amc.days_left === null ? null : parseInt(amc.days_left);
+    amc.visits      = visits;
+    amc.pumps       = (pumpsByAmc[amc.id] || []).map(pump => {
+      const h = history.get(pump.id) || { service_dates: [], breakdown_dates: [] };
+      return { ...pump, ...h, next_service: nextPumpService(amc, h, nextPlannedByAmc[amc.id]) };
+    });
+    amc.pumps_count = amc.pumps_count_set ?? amc.pumps.length;
+    delete amc.pumps_count_set;
+    amc.next_planned = nextPlannedByAmc[amc.id] || null;
+    // Register status: Expired / About To Expire (within the renewal warning days) / On Time
+    amc.register_status = amc.days_left < 0 ? 'Expired'
+      : amc.days_left <= (amc.renewal_reminder_days || 30) ? 'About To Expire' : 'On Time';
   }
   return amcs;
 };
 
 // ────────────────────────────────────────────────────────────
-// GET /api/amc/calendar?year=2026 &client_id= &plant_id= &status=
-// Client-wise / plant-wise AMC visit calendar for one year.
+// GET /api/amc/calendar?year=2026 &fy=1 &client_id= &plant_id= &status=
+// Client-wise / plant-wise AMC visit calendar for a calendar year,
+// or a financial year (Apr–Mar) with fy=1.
 // ────────────────────────────────────────────────────────────
 const getAmcCalendar = async (req, res) => {
   try {
-    const year = parseInt(req.query.year) || new Date().getFullYear();
+    const period = resolvePeriod(req.query);
     const { client_id, plant_id, status } = req.query;
-    const amcs = await loadAmcCalendar({ year, client_id, plant_id, status });
+    const amcs = await loadAmcCalendar({ start: period.start, end: period.end, client_id, plant_id, status });
 
     const allVisits = amcs.flatMap(a => a.visits);
     const byStatus  = {};
@@ -1230,11 +1394,13 @@ const getAmcCalendar = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      year,
+      year: period.year,
+      period: { fy: period.fy, start: period.start, end: period.end, label: period.label, months: period.months },
       summary: {
         contracts: amcs.length,
         clients:   new Set(amcs.map(a => a.client_id)).size,
         plants:    new Set(amcs.map(a => a.plant_id).filter(Boolean)).size,
+        pumps:     amcs.reduce((n, a) => n + (parseInt(a.pumps_count) || 0), 0),
         visits:    allVisits.length,
         by_status: byStatus,
       },
@@ -1290,14 +1456,29 @@ const syncAllAmcVisits = async (req, res) => {
 };
 
 // ────────────────────────────────────────────────────────────
-// GET /api/amc/export/excel?year=2026 &status= &client_id= &plant_id=
-// AMC Visit Calendar workbook:
-//   Sheet 1 "AMC Calendar" — one row per contract, Jan–Dec columns
-//   Sheet 2 "Visit List"   — one row per visit
+// GET /api/amc/export/excel?year=2026 &fy=1 &status= &client_id= &plant_id=
+// AMC Calendar workbook (same layout as the office AMC Calendar file):
+//   "AMC Register"  — one row per contract: status, days left, company,
+//                     plant, region, user, PO, pumps, tenure, services,
+//                     nature, breakdown, per pump, total, per visit
+//   "Calender"      — one row per pump: 1st…Nth service dates actually
+//                     done, breakdown dates, next service
+//   "Month View"    — one row per contract, month columns with visits
+//   "Visit List"    — one row per visit
+//   "Region"        — pumps per region
 // ────────────────────────────────────────────────────────────
 const fmtDate = (d) => d
   ? new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' })
   : '—';
+
+// "YYYY-MM-DD" → Excel date cell value (UTC so the day never shifts)
+const xlDate = (ymd) => {
+  if (!ymd) return null;
+  const [y, m, d] = String(ymd).slice(0, 10).split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d));
+};
+const DATE_FMT  = 'dd-mmm-yy';
+const MONEY_FMT = '#,##0';
 
 const VISIT_FILL = {
   Completed:   'FFD1FAE5',
@@ -1305,157 +1486,298 @@ const VISIT_FILL = {
   Rescheduled: 'FFFEF3C7',
   Pending:     'FFFEE2E2',
 };
+const REGISTER_STATUS = {
+  'Expired':         { font: 'FFB91C1C', fill: 'FFFEE2E2' },
+  'About To Expire': { font: 'FFB45309', fill: 'FFFEF3C7' },
+  'On Time':         { font: 'FF065F46', fill: 'FFD1FAE5' },
+};
 
+const HEADER_FILL = 'FF1F4E78';
 const styleHeaderRow = (row) => {
   row.height = 30;
   row.eachCell((cell) => {
     cell.font      = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
-    cell.fill      = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF065F46' } };
+    cell.fill      = { type: 'pattern', pattern: 'solid', fgColor: { argb: HEADER_FILL } };
     cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
     cell.border    = { top: { style: 'thin' }, bottom: { style: 'thin' }, left: { style: 'thin' }, right: { style: 'thin' } };
   });
 };
 
 const THIN_BORDER = {
-  top:    { style: 'thin', color: { argb: 'FFE5E7EB' } },
-  bottom: { style: 'thin', color: { argb: 'FFE5E7EB' } },
-  left:   { style: 'thin', color: { argb: 'FFE5E7EB' } },
-  right:  { style: 'thin', color: { argb: 'FFE5E7EB' } },
+  top:    { style: 'thin', color: { argb: 'FFD1D5DB' } },
+  bottom: { style: 'thin', color: { argb: 'FFD1D5DB' } },
+  left:   { style: 'thin', color: { argb: 'FFD1D5DB' } },
+  right:  { style: 'thin', color: { argb: 'FFD1D5DB' } },
+};
+
+const borderRow = (row, count) => {
+  for (let c = 1; c <= count; c++) {
+    const cell = row.getCell(c);
+    cell.border = THIN_BORDER;
+    cell.alignment = { vertical: 'middle', wrapText: true, ...(cell.alignment || {}) };
+  }
 };
 
 const addTitle = (ws, colCount, title, info) => {
   ws.mergeCells(1, 1, 1, colCount);
   const t = ws.getCell(1, 1);
   t.value     = title;
-  t.font      = { bold: true, size: 16, color: { argb: 'FF1F2937' } };
-  t.alignment = { horizontal: 'center', vertical: 'middle' };
-  ws.getRow(1).height = 35;
+  t.font      = { bold: true, size: 14, color: { argb: 'FF1F2937' } };
+  t.alignment = { horizontal: 'left', vertical: 'middle' };
+  ws.getRow(1).height = 28;
 
   ws.mergeCells(2, 1, 2, colCount);
   const i = ws.getCell(2, 1);
   i.value     = info;
   i.font      = { size: 10, italic: true, color: { argb: 'FF6B7280' } };
-  i.alignment = { horizontal: 'center' };
-  ws.addRow([]);
+  i.alignment = { horizontal: 'left' };
 };
+
+const ordinalLabel = (n) => ['1st', '2nd', '3rd'][n - 1] || `${n}th`;
 
 const getAmcExcel = async (req, res) => {
   try {
-    const year = parseInt(req.query.year) || new Date().getFullYear();
+    const period = resolvePeriod(req.query);
     const { status, client_id, plant_id } = req.query;
-    const amcs = await loadAmcCalendar({ year, client_id, plant_id, status });
-    const visitCount = amcs.reduce((n, a) => n + a.visits.length, 0);
-    const generated  = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const amcs = await loadAmcCalendar({ start: period.start, end: period.end, client_id, plant_id, status });
+    const today = toYmd(new Date());
+    const generated = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric' });
 
     const wb = new ExcelJS.Workbook();
     wb.creator = 'VDTI Service Hub';
     wb.created = new Date();
 
-    // ── Sheet 1: calendar grid ───────────────────────────────
-    const ws = wb.addWorksheet(`AMC Calendar ${year}`, { views: [{ state: 'frozen', xSplit: 3, ySplit: 4 }] });
+    // ── Sheet 1: AMC Register ─────────────────────────────────
+    const reg = wb.addWorksheet('AMC Register', { views: [{ state: 'frozen', ySplit: 3 }] });
+    const regHeaders = [
+      'Status', 'Days Left', 'Company', 'Plant', 'Region', 'User', 'PO No.', 'No. of Pumps',
+      'Tenure Start', 'Tenure End', 'No. of Service', 'Nature', 'Breakdown', 'Per Pump', 'Total', 'Per Visit',
+    ];
+    addTitle(reg, regHeaders.length,
+      `AMC Register — ${period.label}${status ? ` (${status})` : ''}`,
+      `Today's Date: ${fmtDate(today)}  |  Warning days: renewal reminder set on each contract  |  Contracts: ${amcs.length}  |  Generated: ${generated}`);
+    styleHeaderRow(reg.addRow(regHeaders));
+
+    [...amcs]
+      .sort((x, y) => (x.end_date < y.end_date ? -1 : x.end_date > y.end_date ? 1 : 0))
+      .forEach((a) => {
+        const pumps    = parseInt(a.pumps_count) || 0;
+        const perPump  = a.per_pump_price != null ? parseFloat(a.per_pump_price) : null;
+        const total    = a.total_price != null ? parseFloat(a.total_price) : (perPump != null ? perPump * pumps : null);
+        const services = parseInt(a.visit_count) || null;
+        const row = reg.addRow([
+          a.register_status,
+          a.days_left,
+          a.client_name || '—',
+          a.plant_name || '—',
+          a.region || '—',
+          a.contact_person || '—',
+          a.po_number || '—',
+          pumps,
+          xlDate(a.start_date),
+          xlDate(a.end_date),
+          services ?? '—',
+          a.nature || '—',
+          a.breakdown_visit_count ?? '—',
+          perPump,
+          total,
+          perPump != null && services ? Math.round((perPump / services) * 100) / 100 : null,
+        ]);
+        borderRow(row, regHeaders.length);
+        const st = REGISTER_STATUS[a.register_status];
+        row.getCell(1).font = { bold: true, color: { argb: st.font } };
+        row.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: st.fill } };
+        row.getCell(2).font = { bold: true, color: { argb: st.font } };
+        [9, 10].forEach(c => { row.getCell(c).numFmt = DATE_FMT; });
+        [14, 15, 16].forEach(c => { row.getCell(c).numFmt = MONEY_FMT; });
+        [1, 2, 8, 9, 10, 11, 13].forEach(c => { row.getCell(c).alignment = { horizontal: 'center', vertical: 'middle' }; });
+      });
+
+    reg.columns = [
+      { width: 16 }, { width: 10 }, { width: 24 }, { width: 18 }, { width: 14 }, { width: 20 }, { width: 22 }, { width: 11 },
+      { width: 12 }, { width: 12 }, { width: 11 }, { width: 12 }, { width: 11 }, { width: 12 }, { width: 13 }, { width: 11 },
+    ];
+    reg.autoFilter = { from: { row: 3, column: 1 }, to: { row: 3, column: regHeaders.length } };
+
+    // ── Sheet 2: Calender — one row per pump ──────────────────
+    const maxDone = Math.max(0, ...amcs.flatMap(a => a.pumps.map(p => p.service_dates.length)));
+    const maxPlanned = Math.max(0, ...amcs.map(a => parseInt(a.visit_count) || 0));
+    const serviceCols = Math.min(8, Math.max(4, maxDone, maxPlanned));
+
+    const cal = wb.addWorksheet('Calender', { views: [{ state: 'frozen', xSplit: 3, ySplit: 3 }] });
+    const calHeaders = [
+      'No. of Service', 'Company', 'Plant', 'Users', 'Model', 'SR No.', 'Tenure Start', 'Tenure End',
+      ...Array.from({ length: serviceCols }, (_, i) => `${ordinalLabel(i + 1)} Service`),
+      'Breakdown', 'Next Service', 'AMC ID',
+    ];
+    const firstServiceCol = 9;
+    const nextCol = firstServiceCol + serviceCols + 1;
+    addTitle(cal, calHeaders.length,
+      `AMC Calender — ${period.label}`,
+      `Service dates are the dates each pump was actually serviced. Next Service = last service + interval for the AMC's nature. Generated: ${generated}`);
+    styleHeaderRow(cal.addRow(calHeaders));
+
+    let shade = false;
+    for (const a of amcs) {
+      shade = !shade;
+      // AMC with no pumps registered: one row using its completed visits
+      const pumpRows = a.pumps.length ? a.pumps : [{
+        model_number: '—', serial_number: '—',
+        service_dates: a.visits.filter(v => v.visit_status === 'Completed' && v.category !== 'Breakdown').map(v => v.visit_date),
+        breakdown_dates: a.visits.filter(v => v.category === 'Breakdown').map(v => v.visit_date),
+        next_service: a.next_planned,
+      }];
+
+      pumpRows.forEach((pump, idx) => {
+        const row = cal.addRow([
+          idx === 0 ? (parseInt(a.visit_count) || '—') : '',
+          a.client_name || '—',
+          a.plant_name || '—',
+          a.contact_person || '—',
+          pump.model_number || '—',
+          pump.serial_number || '—',
+          xlDate(a.start_date),
+          xlDate(a.end_date),
+          ...Array.from({ length: serviceCols }, (_, i) => xlDate(pump.service_dates[i])),
+          pump.breakdown_dates.map(d => fmtDate(d)).join(', '),
+          xlDate(pump.next_service),
+          a.id,
+        ]);
+        borderRow(row, calHeaders.length);
+        for (let c = 7; c < firstServiceCol + serviceCols; c++) {
+          row.getCell(c).numFmt = DATE_FMT;
+          row.getCell(c).alignment = { horizontal: 'center', vertical: 'middle' };
+        }
+        row.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
+        if (shade) {
+          for (let c = 1; c <= calHeaders.length; c++) {
+            row.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF3F4F6' } };
+          }
+        }
+        // Next Service: red when due/overdue, amber within 15 days
+        const nextCell = row.getCell(nextCol);
+        nextCell.numFmt = DATE_FMT;
+        nextCell.alignment = { horizontal: 'center', vertical: 'middle' };
+        if (pump.next_service) {
+          const daysTo = Math.round((xlDate(pump.next_service) - xlDate(today)) / 86400000);
+          if (daysTo <= 0)       nextCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+          else if (daysTo <= 15) nextCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+          else                   nextCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD1FAE5' } };
+          nextCell.font = { bold: true };
+        }
+      });
+    }
+
+    cal.columns = [
+      { width: 9 }, { width: 24 }, { width: 18 }, { width: 18 }, { width: 14 }, { width: 18 }, { width: 12 }, { width: 12 },
+      ...Array.from({ length: serviceCols }, () => ({ width: 12 })),
+      { width: 22 }, { width: 13 }, { width: 11 },
+    ];
+
+    // ── Sheet 3: Month View — one row per contract ─────────────
+    const ws = wb.addWorksheet('Month View', { views: [{ state: 'frozen', xSplit: 3, ySplit: 3 }] });
     const gridHeaders = [
       'Sr. No.', 'Client Name', 'Plant Name', 'Plant Location', 'Client User Name', 'Contact No.',
-      'AMC ID', 'AMC Start', 'AMC End', 'Pumps', 'Visits', ...MONTH_SHORT,
+      'AMC ID', 'Pumps', 'Visits', ...period.months.map(m => m.label),
     ];
-    addTitle(ws, gridHeaders.length,
-      `AMC Visit Calendar — ${year}${status ? ` (${status})` : ''}`,
-      `Generated on: ${generated}  |  Contracts: ${amcs.length}  |  Visits: ${visitCount}`);
+    const visitCount = amcs.reduce((n, a) => n + a.visits.length, 0);
+    addTitle(ws, gridHeaders.length, `AMC Visit Calendar — ${period.label}`,
+      `Contracts: ${amcs.length}  |  Visits: ${visitCount}  |  Colours: green Completed · blue Planned · amber Rescheduled · red Pending`);
     styleHeaderRow(ws.addRow(gridHeaders));
-
-    const firstMonthCol = gridHeaders.length - 11; // 1-based column of "Jan"
+    const firstMonthCol = gridHeaders.length - 11;
 
     amcs.forEach((amc, i) => {
-      const months = MONTH_SHORT.map(() => []);
-      for (const v of amc.visits) months[parseInt(v.visit_date.slice(5, 7)) - 1].push(v);
-
+      const months = period.months.map(() => []);
+      for (const v of amc.visits) {
+        const y = parseInt(v.visit_date.slice(0, 4));
+        const m = parseInt(v.visit_date.slice(5, 7));
+        const idx = period.months.findIndex(pm => pm.y === y && pm.m === m);
+        if (idx >= 0) months[idx].push(v);
+      }
       const row = ws.addRow([
-        i + 1,
-        amc.client_name || '—',
-        amc.plant_name || '—',
-        amc.plant_location || '—',
-        amc.contact_person || '—',
-        amc.contact_phone || '—',
-        amc.id,
-        fmtDate(amc.start_date),
-        fmtDate(amc.end_date),
-        amc.pumps_count ?? '—',
-        amc.visit_count ?? amc.visits.length,
+        i + 1, amc.client_name || '—', amc.plant_name || '—', amc.plant_location || '—',
+        amc.contact_person || '—', amc.contact_phone || '—', amc.id,
+        amc.pumps_count ?? '—', amc.visit_count ?? amc.visits.length,
         ...months.map(list => list.map(v => `${v.visit_date.slice(8, 10)}/${v.visit_date.slice(5, 7)} — ${v.visit_status}`).join('\n')),
       ]);
-
-      row.eachCell({ includeEmpty: true }, (cell, col) => {
-        cell.border    = THIN_BORDER;
-        cell.alignment = { vertical: 'middle', wrapText: true, horizontal: col === 1 || col >= 7 ? 'center' : 'left' };
-      });
+      borderRow(row, gridHeaders.length);
       months.forEach((list, m) => {
         if (!list.length) return;
         const cell = row.getCell(firstMonthCol + m);
         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: VISIT_FILL[list[0].visit_status] || 'FFF3F4F6' } };
         cell.font = { size: 10, bold: true };
+        cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
       });
     });
-
     ws.columns = [
-      { width: 7 }, { width: 28 }, { width: 20 }, { width: 30 }, { width: 22 }, { width: 15 },
-      { width: 11 }, { width: 12 }, { width: 12 }, { width: 8 }, { width: 8 },
-      ...MONTH_SHORT.map(() => ({ width: 17 })),
+      { width: 7 }, { width: 24 }, { width: 18 }, { width: 28 }, { width: 20 }, { width: 14 },
+      { width: 11 }, { width: 8 }, { width: 8 }, ...period.months.map(() => ({ width: 16 })),
     ];
 
-    ws.addRow([]);
-    const legend = ws.addRow(['', 'Legend:', ...Object.keys(VISIT_FILL)]);
-    legend.getCell(2).font = { bold: true };
-    Object.keys(VISIT_FILL).forEach((s, k) => {
-      const cell = legend.getCell(3 + k);
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: VISIT_FILL[s] } };
-      cell.alignment = { horizontal: 'center' };
-    });
-
-    // ── Sheet 2: visit list ──────────────────────────────────
-    const wl = wb.addWorksheet('Visit List', { views: [{ state: 'frozen', ySplit: 4 }] });
+    // ── Sheet 4: Visit List ───────────────────────────────────
+    const wl = wb.addWorksheet('Visit List', { views: [{ state: 'frozen', ySplit: 3 }] });
     const listHeaders = [
       'Sr. No.', 'Visit Date', 'Client Name', 'Plant Name', 'Plant Location', 'Client User Name',
       'Visit No.', 'Visit Type', 'Technician Name', 'Visit Status', 'Service Report', 'Remarks', 'Visit ID', 'AMC ID',
     ];
-    addTitle(wl, listHeaders.length, `AMC Visits — ${year}`, `Generated on: ${generated}  |  Visits: ${visitCount}`);
+    addTitle(wl, listHeaders.length, `AMC Visits — ${period.label}`, `Visits: ${visitCount}  |  Generated: ${generated}`);
     styleHeaderRow(wl.addRow(listHeaders));
 
-    const list = amcs
+    amcs
       .flatMap(a => a.visits.map(v => ({ ...v, amc: a })))
-      .sort((x, y) => (x.visit_date < y.visit_date ? -1 : x.visit_date > y.visit_date ? 1 : 0));
-
-    list.forEach((v, i) => {
-      const row = wl.addRow([
-        i + 1,
-        fmtDate(v.visit_date),
-        v.amc.client_name || '—',
-        v.amc.plant_name || '—',
-        v.plant_location || v.amc.plant_location || '—',
-        v.contact_person || v.amc.contact_person || '—',
-        v.amc_visit_no ? `${v.amc_visit_no} of ${v.amc.visit_count || v.amc.visits.length}` : 'Extra',
-        v.category || 'AMC Visit',
-        v.technician_names || 'Not Assigned',
-        v.visit_status,
-        v.has_report ? 'Received' : 'Not Received',
-        v.remarks || '',
-        v.id || 'Not on schedule',
-        v.amc.id,
-      ]);
-      row.eachCell({ includeEmpty: true }, (cell) => {
-        cell.border    = THIN_BORDER;
-        cell.alignment = { vertical: 'middle', wrapText: true };
+      .sort((x, y) => (x.visit_date < y.visit_date ? -1 : x.visit_date > y.visit_date ? 1 : 0))
+      .forEach((v, i) => {
+        const row = wl.addRow([
+          i + 1,
+          xlDate(v.visit_date),
+          v.amc.client_name || '—',
+          v.amc.plant_name || '—',
+          v.plant_location || v.amc.plant_location || '—',
+          v.contact_person || v.amc.contact_person || '—',
+          v.amc_visit_no ? `${v.amc_visit_no} of ${v.amc.visit_count || v.amc.visits.length}` : 'Extra',
+          v.category || 'AMC Visit',
+          v.technician_names || 'Not Assigned',
+          v.visit_status,
+          v.has_report ? 'Received' : 'Not Received',
+          v.remarks || '',
+          v.id || 'Not on schedule',
+          v.amc.id,
+        ]);
+        borderRow(row, listHeaders.length);
+        row.getCell(2).numFmt = DATE_FMT;
+        [1, 2, 7, 10, 11].forEach(c => { row.getCell(c).alignment = { horizontal: 'center', vertical: 'middle' }; });
+        row.getCell(10).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: VISIT_FILL[v.visit_status] || 'FFF3F4F6' } };
+        row.getCell(10).font = { bold: true };
       });
-      [1, 2, 7, 10, 11].forEach(c => { row.getCell(c).alignment = { horizontal: 'center', vertical: 'middle' }; });
-      row.getCell(10).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: VISIT_FILL[v.visit_status] || 'FFF3F4F6' } };
-      row.getCell(10).font = { bold: true };
-    });
-
     wl.columns = [
-      { width: 7 }, { width: 12 }, { width: 28 }, { width: 20 }, { width: 30 }, { width: 22 },
+      { width: 7 }, { width: 12 }, { width: 24 }, { width: 18 }, { width: 28 }, { width: 20 },
       { width: 10 }, { width: 14 }, { width: 24 }, { width: 13 }, { width: 14 }, { width: 30 }, { width: 13 }, { width: 11 },
     ];
 
+    // ── Sheet 5: Region — pumps per region ────────────────────
+    const rg = wb.addWorksheet('Region');
+    addTitle(rg, 3, `Pumps by Region — ${period.label}`, `Contracts running in the period`);
+    styleHeaderRow(rg.addRow(['Region', 'No. of Pumps', 'Contracts']));
+    const byRegion = new Map();
+    for (const a of amcs) {
+      const key = a.region || 'Not set';
+      const cur = byRegion.get(key) || { pumps: 0, contracts: 0 };
+      cur.pumps += parseInt(a.pumps_count) || 0;
+      cur.contracts += 1;
+      byRegion.set(key, cur);
+    }
+    const regionRows = [...byRegion.entries()].sort((x, y) => y[1].pumps - x[1].pumps);
+    for (const [region, v] of regionRows) borderRow(rg.addRow([region, v.pumps, v.contracts]), 3);
+    const totalRow = rg.addRow(['Grand Total',
+      regionRows.reduce((n, [, v]) => n + v.pumps, 0),
+      regionRows.reduce((n, [, v]) => n + v.contracts, 0)]);
+    borderRow(totalRow, 3);
+    totalRow.font = { bold: true };
+    rg.columns = [{ width: 22 }, { width: 14 }, { width: 12 }];
+
     // ── Send file ─────────────────────────────────────────────
-    const filename = `AMC_Visit_Calendar_${year}${status ? `_${status}` : ''}.xlsx`;
+    const tag = period.fy ? `FY${String(period.year).slice(2)}-${String(period.year + 1).slice(2)}` : String(period.year);
+    const filename = `AMC_Calendar_${tag}${status ? `_${status}` : ''}.xlsx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     await wb.xlsx.write(res);

@@ -209,7 +209,7 @@ const getClientById = async (req, res) => {
     };
 
     const plantsResult = await pool.query(
-      `SELECT id, plant_name, location, contact_person, contact_phone, contact_email
+      `SELECT id, plant_name, location, region, contact_person, contact_phone, contact_email
        FROM client_plants WHERE client_id = $1 ORDER BY plant_name`,
       [id]
     );

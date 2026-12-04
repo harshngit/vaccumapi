@@ -19,6 +19,7 @@ const {
 } = require('../controllers/reportController');
 const {
   getMonthlyVisitExcel,
+  getVisitPlannerExcel,
   getMonthlyVisitJSON,
 } = require('../controllers/visitReportController');
 const { protect, authorize } = require('../middleware/authMiddleware');
@@ -500,6 +501,22 @@ router.get('/visit-schedule', protect, getMonthlyVisitJSON);
  *         description: Invalid month value
  */
 router.get('/visit-schedule/excel', protect, getMonthlyVisitExcel);
+
+/**
+ * @swagger
+ * /api/reports/visit-planner/excel:
+ *   get:
+ *     summary: Visit Planner Excel — technicians × days, each cell shows the site / Office / Workshop
+ *     tags: [Reports]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - { in: query, name: from_date,     schema: { type: string, format: date }, description: "Default: Monday of this week" }
+ *       - { in: query, name: to_date,       schema: { type: string, format: date }, description: "Default: from_date + 6 weeks (max 93 days)" }
+ *       - { in: query, name: technician_id, schema: { type: integer } }
+ *     responses:
+ *       200: { description: Excel file }
+ */
+router.get('/visit-planner/excel', protect, getVisitPlannerExcel);
 
 // ────────────────────────────────────────────────────────────
 

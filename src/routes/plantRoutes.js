@@ -49,6 +49,7 @@ router.get('/', protect, getPlants);
  *               client_id:      { type: integer, example: 5 }
  *               plant_name:     { type: string,  example: Pune Plant }
  *               location:       { type: string,  example: "Plot 12, MIDC Chakan, Pune" }
+ *               region:         { type: string,  example: Pune }
  *               contact_person: { type: string,  example: Rahul Patil }
  *               contact_phone:  { type: string,  example: "9876543210" }
  *               contact_email:  { type: string,  example: rahul@client.com }
