@@ -13,6 +13,8 @@ const {
   deleteAmcContract,
   sendAmcEmail,
   getAmcExcel,
+  getAmcCalendar,
+  syncAllAmcVisits,
 } = require('../controllers/amcController');
 const { protect, authorize } = require('../middleware/authMiddleware');
 
@@ -74,6 +76,38 @@ router.get('/expiring', protect, authorize('admin', 'manager'), getExpiringContr
  *               format: binary
  */
 router.get('/export/excel', protect, authorize('admin', 'manager'), getAmcExcel);
+
+/**
+ * @swagger
+ * /api/amc/calendar:
+ *   get:
+ *     summary: AMC visit calendar for one year — client-wise / plant-wise
+ *     description: |
+ *       Contracts running during the year, each with its visits (Visit Schedule jobs linked
+ *       to the AMC). Calendar dates not yet on the Visit Schedule come back with unsynced=true.
+ *     tags: [AMC]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - { in: query, name: year,      schema: { type: integer, example: 2026 } }
+ *       - { in: query, name: client_id, schema: { type: integer } }
+ *       - { in: query, name: plant_id,  schema: { type: integer } }
+ *       - { in: query, name: status,    schema: { type: string, enum: [Active, Expiring Soon, Expired] } }
+ *     responses:
+ *       200: { description: Calendar data }
+ */
+router.get('/calendar', protect, getAmcCalendar);
+
+/**
+ * @swagger
+ * /api/amc/sync-visits:
+ *   post:
+ *     summary: Back-fill Visit Schedule entries from the calendar of every running AMC (upcoming dates only)
+ *     tags: [AMC]
+ *     security: [{ bearerAuth: [] }]
+ *     responses:
+ *       200: { description: Counts of visits created / updated / removed }
+ */
+router.post('/sync-visits', protect, authorize('admin'), syncAllAmcVisits);
 
 // ────────────────────────────────────────────────────────────
 

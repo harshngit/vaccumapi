@@ -28,6 +28,7 @@ const dataRoutes            = require('./routes/dataRoutes');
 const erpRoutes             = require('./routes/erpRoutes');
 const attendanceRoutes      = require('./routes/attendanceRoutes'); // ✅ NEW
 const whatsappRoutes        = require('./routes/whatsappRoutes');
+const plantRoutes           = require('./routes/plantRoutes');
 
 const app = express();
 
@@ -90,6 +91,7 @@ app.use('/api/data',             dataRoutes);
 app.use('/api/erp',              erpRoutes);
 app.use('/api/attendance',       attendanceRoutes); // ✅ NEW
 app.use('/api/whatsapp',         whatsappRoutes);
+app.use('/api/plants',           plantRoutes);
 
 // ─── Health Check ────────────────────────────────────────────
 app.get('/health', (req, res) => {

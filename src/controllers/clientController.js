@@ -65,7 +65,8 @@ const getClients = async (req, res) => {
     values.push(limit, offset);
     const result = await pool.query(
       `SELECT id, name, contact_person, email, phone, gst_no, address, type, status,
-              contract_value, join_date, created_at, updated_at
+              contract_value, join_date, created_at, updated_at,
+              (SELECT COUNT(*)::int FROM client_plants cp WHERE cp.client_id = clients.id) AS plant_count
        FROM clients ${where}
        ORDER BY created_at DESC
        LIMIT $${values.length - 1} OFFSET $${values.length}`,
@@ -206,6 +207,13 @@ const getClientById = async (req, res) => {
       open_jobs:        parseInt(statsResult.rows[0].open_jobs),
       active_amc_count: parseInt(statsResult.rows[0].active_amc_count),
     };
+
+    const plantsResult = await pool.query(
+      `SELECT id, plant_name, location, contact_person, contact_phone, contact_email
+       FROM client_plants WHERE client_id = $1 ORDER BY plant_name`,
+      [id]
+    );
+    client.plants = plantsResult.rows;
 
     return res.status(200).json({ success: true, data: client });
 

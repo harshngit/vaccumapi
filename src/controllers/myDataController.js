@@ -144,10 +144,13 @@ const getMyData = async (req, res) => {
       pool.query(
         `SELECT j.id, j.title, j.status, j.priority, j.category,
                 j.amount, j.raised_date, j.scheduled_date, j.closed_date,
-                c.name AS client_name, a.title AS amc_title, a.plant_name AS amc_plant_name
+                c.name AS client_name, a.title AS amc_title, a.plant_name AS amc_plant_name,
+                COALESCE(jp.plant_name, a.plant_name) AS plant_name, j.plant_location,
+                j.contact_person, j.contact_phone, j.remarks, j.visit_status
          FROM jobs j
          LEFT JOIN clients       c ON c.id = j.client_id
          LEFT JOIN amc_contracts a ON a.id = j.amc_id
+         LEFT JOIN client_plants jp ON jp.id = j.plant_id
          WHERE j.technician_id = $1
          ORDER BY j.created_at DESC LIMIT 50`,
         [techId]

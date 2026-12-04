@@ -5,6 +5,83 @@
 
 const pool = require('../config/db');
 const { Errors } = require('../utils/AppError');
+const { VISIT_DATE_SQL, VISIT_STATUS_SQL } = require('../utils/visits');
+
+// ────────────────────────────────────────────────────────────
+// AMC & Service overview — KPI tiles + short lists
+// ────────────────────────────────────────────────────────────
+const getAmcOverview = async () => {
+  const [amcRes, visitRes, expiringRes, upcomingRes] = await Promise.all([
+    pool.query(`
+      SELECT
+        COUNT(DISTINCT a.client_id)                               AS amc_clients,
+        COUNT(DISTINCT a.plant_id)                                AS amc_plants,
+        COUNT(*)                                                  AS running_contracts,
+        COUNT(*) FILTER (WHERE a.status = 'Expiring Soon')        AS expiring_soon,
+        COALESCE(SUM(COALESCE(a.pumps_count,
+          (SELECT COUNT(*) FROM amc_pumps ap WHERE ap.amc_id = a.id))), 0) AS amc_pumps
+      FROM amc_contracts a
+      WHERE a.status <> 'Expired' AND a.end_date >= CURRENT_DATE
+    `),
+    pool.query(`
+      SELECT
+        COUNT(*) FILTER (WHERE j.category = 'AMC Visit'
+                           AND ${VISIT_STATUS_SQL} IN ('Planned', 'Rescheduled')
+                           AND ${VISIT_DATE_SQL} BETWEEN CURRENT_DATE AND CURRENT_DATE + 30) AS upcoming_amc_visits,
+        COUNT(*) FILTER (WHERE ${VISIT_STATUS_SQL} = 'Pending')                          AS pending_visits,
+        COUNT(*) FILTER (WHERE ${VISIT_STATUS_SQL} = 'Completed'
+                           AND COALESCE(j.closed_date, ${VISIT_DATE_SQL}) >= DATE_TRUNC('year', CURRENT_DATE)) AS completed_visits_this_year,
+        COUNT(*) FILTER (WHERE ${VISIT_STATUS_SQL} = 'Completed'
+                           AND COALESCE(j.closed_date, ${VISIT_DATE_SQL}) >= DATE_TRUNC('month', CURRENT_DATE)) AS completed_visits_this_month,
+        COUNT(*) FILTER (WHERE ${VISIT_STATUS_SQL} = 'Pending'
+                           AND j.category IN ('Service', 'Breakdown'))                   AS pending_service_visits
+      FROM jobs j
+      WHERE j.status::text <> 'Cancelled'
+    `),
+    pool.query(`
+      SELECT a.id, a.title, a.end_date, (a.end_date - CURRENT_DATE) AS days_left,
+             c.name AS client_name, COALESCE(p.plant_name, a.plant_name) AS plant_name
+      FROM amc_contracts a
+      LEFT JOIN clients c       ON c.id = a.client_id
+      LEFT JOIN client_plants p ON p.id = a.plant_id
+      WHERE a.status = 'Expiring Soon'
+      ORDER BY a.end_date ASC
+      LIMIT 5
+    `),
+    pool.query(`
+      SELECT j.id, j.amc_id, j.category, ${VISIT_DATE_SQL} AS visit_date, ${VISIT_STATUS_SQL} AS visit_status,
+             c.name AS client_name, COALESCE(jp.plant_name, a.plant_name) AS plant_name, j.plant_location,
+             (SELECT string_agg(t.name, ', ' ORDER BY jt.assigned_at)
+              FROM job_technicians jt JOIN technicians t ON t.id = jt.technician_id
+              WHERE jt.job_id = j.id) AS technician_names
+      FROM jobs j
+      LEFT JOIN clients c        ON c.id  = j.client_id
+      LEFT JOIN amc_contracts a  ON a.id  = j.amc_id
+      LEFT JOIN client_plants jp ON jp.id = j.plant_id
+      WHERE j.category = 'AMC Visit' AND j.status::text NOT IN ('Closed', 'Cancelled')
+        AND ${VISIT_DATE_SQL} >= CURRENT_DATE
+      ORDER BY ${VISIT_DATE_SQL} ASC, j.id ASC
+      LIMIT 8
+    `),
+  ]);
+
+  const a = amcRes.rows[0];
+  const v = visitRes.rows[0];
+  return {
+    total_amc_clients:          parseInt(a.amc_clients),
+    total_amc_plants:           parseInt(a.amc_plants),
+    total_amc_pumps:            parseInt(a.amc_pumps),
+    running_contracts:          parseInt(a.running_contracts),
+    upcoming_amc_visits:        parseInt(v.upcoming_amc_visits),
+    pending_visits:             parseInt(v.pending_visits),
+    completed_visits_this_year: parseInt(v.completed_visits_this_year),
+    completed_visits_this_month:parseInt(v.completed_visits_this_month),
+    amc_expiring_soon:          parseInt(a.expiring_soon),
+    pending_service_visits:     parseInt(v.pending_service_visits),
+    expiring_contracts:         expiringRes.rows,
+    upcoming_visits:            upcomingRes.rows,
+  };
+};
 
 // ────────────────────────────────────────────────────────────
 // GET /api/dashboard
@@ -233,10 +310,13 @@ const getDashboard = async (req, res) => {
     }));
 
 
+    const amc_overview = await getAmcOverview();
+
     return res.status(200).json({
       success: true,
       data: {
         stats,
+        amc_overview,
         job_status_breakdown,
         monthly_stats,
         revenue_trend,
@@ -358,7 +438,8 @@ const getMyDashboard = async (req, res) => {
       // 4. Upcoming scheduled visits (next 14 days)
       pool.query(
         `SELECT j.id, j.title, j.scheduled_date, j.status, j.priority, j.category,
-                c.name AS client_name, c.address AS site_location, c.phone AS client_phone
+                c.name AS client_name, COALESCE(j.plant_location, c.address) AS site_location,
+                COALESCE(j.contact_phone, c.phone) AS client_phone, j.contact_person
          FROM jobs j
          LEFT JOIN clients c ON c.id = j.client_id
          WHERE j.technician_id = $1
@@ -398,7 +479,7 @@ const getMyDashboard = async (req, res) => {
       pool.query(
         `SELECT j.id, j.title, j.status, j.priority, j.category,
                 j.scheduled_date,
-                c.name AS client_name, c.address AS site_location
+                c.name AS client_name, COALESCE(j.plant_location, c.address) AS site_location, j.contact_person
          FROM jobs j
          LEFT JOIN clients c ON c.id = j.client_id
          WHERE j.technician_id = $1

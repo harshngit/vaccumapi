@@ -86,11 +86,12 @@ const notifyTechnicianJobAssignment = async (jobId, technicianId) => {
     const result = await pool.query(
       `SELECT j.id, j.title, j.scheduled_date, j.start_date, j.end_date,
               t.name AS technician_name, t.phone AS technician_phone,
-              c.name AS client_name, a.plant_name
+              c.name AS client_name, COALESCE(jp.plant_name, a.plant_name) AS plant_name
        FROM jobs j
        JOIN technicians t ON t.id = $2
        LEFT JOIN clients c ON c.id = j.client_id
        LEFT JOIN amc_contracts a ON a.id = j.amc_id
+       LEFT JOIN client_plants jp ON jp.id = j.plant_id
        WHERE j.id = $1`,
       [jobId, technicianId]
     );

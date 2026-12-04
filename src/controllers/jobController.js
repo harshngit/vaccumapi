@@ -16,16 +16,19 @@ const { notify } = require('./notificationController');
 const wsManager  = require('../config/websocketManager');
 const { logActivity } = require('./activityController');
 const { notifyTechnicianJobAssignment, notifyJobCancellation } = require('./whatsappController');
+const {
+  generateJobId, isValidVisitStatus, VISIT_STATUSES, VISIT_DATE_SQL, VISIT_STATUS_SQL,
+} = require('../utils/visits');
+const { syncServiceDateFromJob, ymd } = require('../services/amcVisitSync');
 
-// ─── Helper: generate next job ID ────────────────────────────
-const generateJobId = async (client) => {
-  const result = await client.query(
-    `SELECT id FROM jobs ORDER BY id DESC LIMIT 1`
-  );
-  if (result.rows.length === 0) return 'JOB-0001';
-  const lastNum = parseInt(result.rows[0].id.replace('JOB-', ''), 10);
-  return `JOB-${String(lastNum + 1).padStart(4, '0')}`;
-};
+// Visit columns for job reads (needs joins a = amc_contracts, jp = client_plants)
+const VISIT_COLUMNS = `
+         j.plant_id, COALESCE(jp.plant_name, a.plant_name) AS plant_name,
+         j.plant_location, j.contact_person, j.contact_phone, j.remarks,
+         ${VISIT_STATUS_SQL} AS visit_status, j.visit_status AS visit_status_set,
+         j.amc_visit_no, j.original_visit_date,`;
+
+const trimOrNull = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 
 // ────────────────────────────────────────────────────────────
 // GET /api/jobs
@@ -35,7 +38,14 @@ const getJobs = async (req, res) => {
     const page   = Math.max(1, parseInt(req.query.page)  || 1);
     const limit  = Math.min(100, Math.max(1, parseInt(req.query.limit) || 50));
     const offset = (page - 1) * limit;
-    const { status, priority, category, client_id, technician_id, amc_id, search, from_date, to_date } = req.query;
+    const {
+      status, priority, category, client_id, technician_id, amc_id, search, from_date, to_date,
+      plant_id, visit_status, visit_from, visit_to,
+    } = req.query;
+    if (visit_status && !isValidVisitStatus(visit_status)) {
+      return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR,
+        `Invalid visit_status. Allowed: ${VISIT_STATUSES.join(', ')}.`, { field: 'visit_status' });
+    }
 
     if (status   && !isValidJobStatus(status))   return sendError(res, 400, ERROR_CODES.INVALID_JOB_STATUS,   'Invalid status. Allowed: Raised, Assigned, In Progress, Closed.',               { field: 'status' });
     if (priority && !isValidJobPriority(priority)) return sendError(res, 400, ERROR_CODES.INVALID_JOB_PRIORITY, 'Invalid priority. Allowed: Low, Medium, High, Critical.',                       { field: 'priority' });
@@ -52,10 +62,15 @@ const getJobs = async (req, res) => {
     if (amc_id)        { values.push(amc_id);              conditions.push(`j.amc_id = $${values.length}`); }
     if (from_date)     { values.push(from_date);           conditions.push(`j.raised_date >= $${values.length}`); }
     if (to_date)       { values.push(to_date);             conditions.push(`j.raised_date <= $${values.length}`); }
+    if (plant_id)      { values.push(parseInt(plant_id));  conditions.push(`j.plant_id = $${values.length}`); }
+    if (visit_status)  { values.push(visit_status);        conditions.push(`${VISIT_STATUS_SQL} = $${values.length}`); }
+    if (visit_from)    { values.push(visit_from);          conditions.push(`${VISIT_DATE_SQL} >= $${values.length}::date`); }
+    if (visit_to)      { values.push(visit_to);            conditions.push(`${VISIT_DATE_SQL} <= $${values.length}::date`); }
     if (search) {
       values.push(`%${search.toLowerCase()}%`);
       const idx = values.length;
-      conditions.push(`(LOWER(j.id) LIKE $${idx} OR LOWER(j.title) LIKE $${idx})`);
+      conditions.push(`(LOWER(j.id) LIKE $${idx} OR LOWER(j.title) LIKE $${idx}
+        OR LOWER(COALESCE(j.plant_location, '')) LIKE $${idx} OR LOWER(COALESCE(j.contact_person, '')) LIKE $${idx})`);
     }
 
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -68,7 +83,7 @@ const getJobs = async (req, res) => {
       `SELECT
          j.id, j.title, j.description,
          j.client_id, c.name AS client_name,
-         j.amc_id,    a.title AS amc_title, a.plant_name AS amc_plant_name,
+         j.amc_id,    a.title AS amc_title, a.plant_name AS amc_plant_name,${VISIT_COLUMNS}
          j.status, j.priority, j.category, j.amount,
          j.raised_date, j.scheduled_date, j.start_date, j.end_date, j.closed_date,
          j.raised_by_user_id,
@@ -83,6 +98,7 @@ const getJobs = async (req, res) => {
        FROM jobs j
        LEFT JOIN clients       c ON c.id = j.client_id
        LEFT JOIN amc_contracts a ON a.id = j.amc_id
+       LEFT JOIN client_plants jp ON jp.id = j.plant_id
        ${where}
        ORDER BY j.created_at DESC
        LIMIT $${values.length - 1} OFFSET $${values.length}`,
@@ -145,7 +161,7 @@ const getJobsByUser = async (req, res) => {
       `SELECT
          j.id, j.title, j.description,
          j.client_id, c.name AS client_name,
-         j.amc_id,    a.title AS amc_title, a.plant_name AS amc_plant_name,
+         j.amc_id,    a.title AS amc_title, a.plant_name AS amc_plant_name,${VISIT_COLUMNS}
          j.status, j.priority, j.category, j.amount,
          j.raised_date, j.scheduled_date, j.start_date, j.end_date, j.closed_date,
          j.raised_by_user_id,
@@ -160,6 +176,7 @@ const getJobsByUser = async (req, res) => {
        FROM jobs j
        LEFT JOIN clients       c ON c.id = j.client_id
        LEFT JOIN amc_contracts a ON a.id = j.amc_id
+       LEFT JOIN client_plants jp ON jp.id = j.plant_id
        ${where}
        ORDER BY j.created_at DESC
        LIMIT $${values.length - 1} OFFSET $${values.length}`,
@@ -192,6 +209,8 @@ const createJob = async (req, res) => {
       scheduled_date,           // single-day mode
       start_date, end_date,     // date-range mode
       amount = 0, amc_id,
+      plant_id, plant_location, contact_person, contact_phone, remarks,
+      visit_status = 'Planned',
     } = req.body;
 
     // Normalise technician_ids — accept array or single value
@@ -233,8 +252,44 @@ const createJob = async (req, res) => {
         'Invalid category. Allowed: Service, AMC Visit, Breakdown, Installation & Commissioning, Inspection, Workshop, Office, Trial.', { field: 'category' });
     }
 
+    if (!isValidVisitStatus(visit_status)) {
+      return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR,
+        `Invalid visit_status. Allowed: ${VISIT_STATUSES.join(', ')}.`, { field: 'visit_status' });
+    }
+
     const clientCheck = await dbClient.query('SELECT id, name FROM clients WHERE id = $1', [client_id]);
     if (clientCheck.rows.length === 0) return Errors.clientNotFound(res);
+
+    // Plant: explicit plant_id, else the linked AMC's plant
+    let plantId = plant_id ? parseInt(plant_id) : null;
+    if (!plantId && amc_id) {
+      const amcPlant = await dbClient.query('SELECT plant_id FROM amc_contracts WHERE id = $1', [amc_id]);
+      plantId = amcPlant.rows[0]?.plant_id || null;
+    }
+    let plant = null;
+    if (plantId) {
+      const plantCheck = await dbClient.query(
+        'SELECT id, location, contact_person, contact_phone FROM client_plants WHERE id = $1 AND client_id = $2',
+        [plantId, client_id]
+      );
+      if (!plantCheck.rows.length) {
+        return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR,
+          'Selected plant does not belong to this client.', { field: 'plant_id' });
+      }
+      plant = plantCheck.rows[0];
+    }
+
+    // Plant location and client user name are mandatory for every visit
+    const visitLocation = trimOrNull(plant_location) || plant?.location || null;
+    const visitContact  = trimOrNull(contact_person) || plant?.contact_person || null;
+    const visitPhone    = trimOrNull(contact_phone)  || plant?.contact_phone  || null;
+    const missingVisit  = [];
+    if (!visitLocation) missingVisit.push('plant_location');
+    if (!visitContact)  missingVisit.push('contact_person');
+    if (missingVisit.length) {
+      return sendError(res, 400, ERROR_CODES.MISSING_REQUIRED_FIELDS,
+        `Please fill in all required fields: ${missingVisit.join(', ')}.`, { missing_fields: missingVisit });
+    }
 
     // Validate all technician IDs
     for (const tid of techIds) {
@@ -262,8 +317,10 @@ const createJob = async (req, res) => {
     const result = await dbClient.query(
       `INSERT INTO jobs
          (id, title, description, client_id, technician_id, amc_id, status, priority,
-          category, amount, raised_date, scheduled_date, start_date, end_date, raised_by_user_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CURRENT_DATE, $11, $12, $13, $14)
+          category, amount, raised_date, scheduled_date, start_date, end_date, raised_by_user_id,
+          plant_id, plant_location, contact_person, contact_phone, remarks, visit_status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CURRENT_DATE, $11, $12, $13, $14,
+               $15, $16, $17, $18, $19, $20)
        RETURNING *`,
       [
         jobId, title.trim(), description || null,
@@ -273,6 +330,8 @@ const createJob = async (req, res) => {
         scheduled_date || null,
         start_date || null, end_date || null,
         req.user.id,
+        plant ? plant.id : null, visitLocation, visitContact, visitPhone,
+        trimOrNull(remarks), visit_status,
       ]
     );
 
@@ -329,7 +388,7 @@ const getJobById = async (req, res) => {
       `SELECT
          j.id, j.title, j.description,
          j.client_id, c.name AS client_name,
-         j.amc_id,    a.title AS amc_title, a.plant_name AS amc_plant_name,
+         j.amc_id,    a.title AS amc_title, a.plant_name AS amc_plant_name,${VISIT_COLUMNS}
          a.status AS amc_status,
          j.status, j.priority, j.category, j.amount,
          j.raised_date, j.scheduled_date, j.start_date, j.end_date, j.closed_date,
@@ -344,6 +403,7 @@ const getJobById = async (req, res) => {
        FROM jobs j
        LEFT JOIN clients       c ON c.id = j.client_id
        LEFT JOIN amc_contracts a ON a.id = j.amc_id
+       LEFT JOIN client_plants jp ON jp.id = j.plant_id
        WHERE j.id = $1`,
       [id]
     );
@@ -389,6 +449,7 @@ const updateJob = async (req, res) => {
       title, description, priority, category,
       scheduled_date, start_date, end_date,
       amount, amc_id, technician_ids,
+      plant_id, plant_location, contact_person, contact_phone, remarks, visit_status,
     } = req.body;
 
     const hasTechIds = technician_ids !== undefined;
@@ -398,7 +459,9 @@ const updateJob = async (req, res) => {
 
     if (!title && description === undefined && !priority && !category &&
         scheduled_date === undefined && start_date === undefined && end_date === undefined &&
-        amount === undefined && amc_id === undefined && !hasTechIds) {
+        amount === undefined && amc_id === undefined && !hasTechIds &&
+        plant_id === undefined && plant_location === undefined && contact_person === undefined &&
+        contact_phone === undefined && remarks === undefined && visit_status === undefined) {
       return sendError(res, 400, ERROR_CODES.NO_FIELDS_TO_UPDATE, 'No fields provided to update.');
     }
 
@@ -435,6 +498,44 @@ const updateJob = async (req, res) => {
       }
     }
 
+    if (visit_status !== undefined && !isValidVisitStatus(visit_status)) {
+      return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR,
+        `Invalid visit_status. Allowed: ${VISIT_STATUSES.join(', ')}.`, { field: 'visit_status' });
+    }
+
+    // Plant change — must belong to the job's client; brings its location / contact along
+    let newPlantId = cur.plant_id;
+    let plant = null;
+    if (plant_id !== undefined) {
+      newPlantId = plant_id ? parseInt(plant_id) : null;
+      if (newPlantId) {
+        const plantCheck = await pool.query(
+          'SELECT id, location, contact_person, contact_phone FROM client_plants WHERE id = $1 AND client_id = $2',
+          [newPlantId, cur.client_id]
+        );
+        if (!plantCheck.rows.length) {
+          return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR,
+            'Selected plant does not belong to this client.', { field: 'plant_id' });
+        }
+        plant = plantCheck.rows[0];
+      }
+    }
+    const plantChanged = plant_id !== undefined && newPlantId !== cur.plant_id;
+    const pickVisit = (sent, fromPlant, current) =>
+      sent !== undefined ? trimOrNull(sent) : (plantChanged && fromPlant ? fromPlant : current);
+    const newPlantLocation = pickVisit(plant_location, plant?.location, cur.plant_location);
+    const newContactPerson = pickVisit(contact_person, plant?.contact_person, cur.contact_person);
+    const newContactPhone  = pickVisit(contact_phone, plant?.contact_phone, cur.contact_phone);
+    const newRemarks       = remarks !== undefined ? trimOrNull(remarks) : cur.remarks;
+
+    const missingVisit = [];
+    if (!newPlantLocation) missingVisit.push('plant_location');
+    if (!newContactPerson) missingVisit.push('contact_person');
+    if (missingVisit.length) {
+      return sendError(res, 400, ERROR_CODES.MISSING_REQUIRED_FIELDS,
+        `Please fill in all required fields: ${missingVisit.join(', ')}.`, { missing_fields: missingVisit });
+    }
+
     const newTitle         = title          ? title.trim()              : cur.title;
     const newDescription   = description    !== undefined               ? description          : cur.description;
     const newPriority      = priority       || cur.priority;
@@ -445,6 +546,15 @@ const updateJob = async (req, res) => {
     const newAmount        = amount         !== undefined               ? parseFloat(amount)       : cur.amount;
     const newAmcId         = amc_id         !== undefined               ? (amc_id || null)         : cur.amc_id;
     const primaryTechId    = hasTechIds     ? (techIds[0] || null)      : cur.technician_id;
+
+    // Moving the visit date marks it Rescheduled (unless a status was sent)
+    const oldVisitDate = ymd(cur.scheduled_date || cur.start_date);
+    const newVisitDate = ymd(newScheduledDate || newStartDate);
+    const dateChanged  = !!oldVisitDate && !!newVisitDate && oldVisitDate !== newVisitDate;
+    const newVisitStatus = visit_status !== undefined
+      ? visit_status
+      : (dateChanged && cur.visit_status !== 'Completed' ? 'Rescheduled' : cur.visit_status);
+    const newOriginalDate = dateChanged ? (cur.original_visit_date || oldVisitDate) : cur.original_visit_date;
 
     let newStatus = cur.status;
     if (primaryTechId && !cur.technician_id && cur.status === 'Raised') {
@@ -458,14 +568,23 @@ const updateJob = async (req, res) => {
       const result = await dbClient.query(
         `UPDATE jobs
          SET title=$1, description=$2, technician_id=$3, priority=$4, category=$5,
-             scheduled_date=$6, start_date=$7, end_date=$8, amount=$9, status=$10, amc_id=$11
-         WHERE id=$12
+             scheduled_date=$6, start_date=$7, end_date=$8, amount=$9, status=$10, amc_id=$11,
+             plant_id=$12, plant_location=$13, contact_person=$14, contact_phone=$15,
+             remarks=$16, visit_status=$17, original_visit_date=$18
+         WHERE id=$19
          RETURNING *`,
         [newTitle, newDescription, primaryTechId, newPriority, newCategory,
-         newScheduledDate, newStartDate, newEndDate, newAmount, newStatus, newAmcId, id]
+         newScheduledDate, newStartDate, newEndDate, newAmount, newStatus, newAmcId,
+         newPlantId, newPlantLocation, newContactPerson, newContactPhone,
+         newRemarks, newVisitStatus, newOriginalDate, id]
       );
 
+      // A visit from the AMC calendar was moved — update the calendar too
+      if (dateChanged) await syncServiceDateFromJob(dbClient, result.rows[0]);
+
       // Replace technician assignments only if technician_ids was explicitly passed
+      const prevTechs = await dbClient.query('SELECT technician_id FROM job_technicians WHERE job_id = $1', [id]);
+      const prevTechIds = new Set(prevTechs.rows.map(r => r.technician_id));
       if (hasTechIds && techIds !== null) {
         await dbClient.query('DELETE FROM job_technicians WHERE job_id = $1', [id]);
         for (const tid of techIds) {
@@ -478,10 +597,10 @@ const updateJob = async (req, res) => {
 
       await dbClient.query('COMMIT');
 
-      // Notify newly added technicians
+      // Notify only technicians who were not on the visit before
       if (hasTechIds && techIds) {
         for (const tid of techIds) {
-          if (tid !== cur.technician_id) {
+          if (!prevTechIds.has(tid) && tid !== cur.technician_id) {
             notifyTechnicianJobAssignment(id, tid)
               .catch(e => console.error('[WhatsApp] job assign notify', e.message));
           }
@@ -558,6 +677,7 @@ const updateJobStatus = async (req, res) => {
     const result = await dbClient.query(
       `UPDATE jobs
        SET status       = $1,
+           visit_status = ${status === 'Closed' ? "'Completed'" : 'visit_status'},
            closed_date  = ${status === 'Closed'    ? 'CURRENT_DATE' : 'NULL'},
            cancelled_at = ${status === 'Cancelled' ? 'NOW()'        : 'NULL'},
            cancelled_by = ${status === 'Cancelled' ? req.user.id    : 'NULL'},

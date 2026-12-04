@@ -1,12 +1,13 @@
 // ============================================================
 // src/controllers/visitReportController.js
-// Monthly / Day-wise Visit Schedule Excel Report
+// Visit Schedule — Excel download + JSON
 // ============================================================
 
 const pool    = require('../config/db');
 const ExcelJS = require('exceljs');
 const { sendError, Errors } = require('../utils/AppError');
 const ERROR_CODES = require('../utils/errorCodes');
+const { VISIT_STATUSES, isValidVisitStatus, VISIT_DATE_SQL, VISIT_STATUS_SQL } = require('../utils/visits');
 
 const MONTHS = [
   'January','February','March','April','May','June',
@@ -17,375 +18,260 @@ const fmtDate = (d) => d
   ? new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' })
   : '—';
 
-// ────────────────────────────────────────────────────────────
-// Shared query builder
-// Params: year, month (1-12), optional day, technician_id,
-//         status, category
-// Returns: { visits, title }
-// ────────────────────────────────────────────────────────────
-const buildVisitQuery = async ({ year, month, day, technician_id, status, category }) => {
-  const startDate = `${year}-${String(month).padStart(2, '0')}-01`;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-  // Date range condition — support single day or full month
-  let dateCondition;
-  const values = [];
+// ────────────────────────────────────────────────────────────
+// Work out the date range + label from the query.
+//   ?from_date=2026-04-01&to_date=2026-06-30  — any range
+//   ?month=6&year=2026                        — full month
+//   ?month=6&year=2026&day=15                 — single day
+// ────────────────────────────────────────────────────────────
+const resolveRange = (q) => {
+  if (q.from_date || q.to_date) {
+    if ((q.from_date && !DATE_RE.test(q.from_date)) || (q.to_date && !DATE_RE.test(q.to_date))) {
+      return { error: 'from_date / to_date must be in YYYY-MM-DD format.' };
+    }
+    const label = `${q.from_date ? fmtDate(q.from_date) : 'Start'} to ${q.to_date ? fmtDate(q.to_date) : 'End'}`;
+    return { from: q.from_date || null, to: q.to_date || null, label, fileTag: `${q.from_date || 'start'}_to_${q.to_date || 'end'}` };
+  }
 
+  const year  = parseInt(q.year)  || new Date().getFullYear();
+  const month = parseInt(q.month) || (new Date().getMonth() + 1);
+  const day   = q.day ? parseInt(q.day) : null;
+  if (month < 1 || month > 12) return { error: 'Month must be between 1 and 12.' };
+
+  const mm = String(month).padStart(2, '0');
   if (day) {
-    values.push(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`);
-    dateCondition = `COALESCE(j.scheduled_date, j.start_date) = $${values.length}::date`;
-  } else {
-    values.push(startDate);
-    dateCondition = `(
-      COALESCE(j.scheduled_date, j.start_date) >= $${values.length}::date
-      AND COALESCE(j.scheduled_date, j.start_date) < ($${values.length}::date + INTERVAL '1 month')
-    )`;
+    const d = `${year}-${mm}-${String(day).padStart(2, '0')}`;
+    return { from: d, to: d, label: `${String(day).padStart(2, '0')} ${MONTHS[month - 1]} ${year}`, fileTag: `${String(day).padStart(2, '0')}_${MONTHS[month - 1]}_${year}` };
   }
+  const lastDay = new Date(year, month, 0).getDate();
+  return { from: `${year}-${mm}-01`, to: `${year}-${mm}-${lastDay}`, label: `${MONTHS[month - 1]} ${year}`, fileTag: `${MONTHS[month - 1]}_${year}` };
+};
 
-  const conditions = [dateCondition];
+// ────────────────────────────────────────────────────────────
+// Shared query — one row per visit (job), ordered by visit date
+// Filters: technician_id, status (job), visit_status, category,
+//          client_id, plant_id, amc_id
+// ────────────────────────────────────────────────────────────
+const loadVisits = async ({ from, to }, q) => {
+  const values     = [];
+  const conditions = [`${VISIT_DATE_SQL} IS NOT NULL`];
 
-  if (technician_id) {
-    values.push(parseInt(technician_id));
-    conditions.push(`EXISTS (
-      SELECT 1 FROM job_technicians jt2
-      WHERE jt2.job_id = j.id AND jt2.technician_id = $${values.length}
-    )`);
-  }
-  if (status) {
-    values.push(status);
-    conditions.push(`j.status = $${values.length}`);
-  }
-  if (category) {
-    values.push(category);
-    conditions.push(`j.category = $${values.length}`);
-  }
+  if (from) { values.push(from); conditions.push(`${VISIT_DATE_SQL} >= $${values.length}::date`); }
+  if (to)   { values.push(to);   conditions.push(`${VISIT_DATE_SQL} <= $${values.length}::date`); }
 
-  const where = conditions.join(' AND ');
+  if (q.technician_id) {
+    values.push(parseInt(q.technician_id));
+    conditions.push(`EXISTS (SELECT 1 FROM job_technicians jt2 WHERE jt2.job_id = j.id AND jt2.technician_id = $${values.length})`);
+  }
+  if (q.status)       { values.push(q.status);              conditions.push(`j.status = $${values.length}`); }
+  if (q.visit_status) { values.push(q.visit_status);        conditions.push(`${VISIT_STATUS_SQL} = $${values.length}`); }
+  if (q.category)     { values.push(q.category);            conditions.push(`j.category = $${values.length}`); }
+  if (q.client_id)    { values.push(parseInt(q.client_id)); conditions.push(`j.client_id = $${values.length}`); }
+  if (q.plant_id)     { values.push(parseInt(q.plant_id));  conditions.push(`j.plant_id = $${values.length}`); }
+  if (q.amc_id)       { values.push(q.amc_id);              conditions.push(`j.amc_id = $${values.length}`); }
 
   const result = await pool.query(
     `SELECT
-       j.id                                                           AS job_id,
-       EXTRACT(YEAR FROM COALESCE(j.scheduled_date, j.start_date))::int AS year,
-       COALESCE(j.scheduled_date, j.start_date)                      AS visit_date,
+       j.id                                     AS job_id,
+       ${VISIT_DATE_SQL}                        AS visit_date,
+       j.end_date,
+       c.name                                   AS client_name,
+       COALESCE(jp.plant_name, a.plant_name)    AS plant_name,
+       j.plant_location,
+       j.category                               AS visit_type,
        (
          SELECT string_agg(t2.name, ', ' ORDER BY jt.assigned_at)
          FROM job_technicians jt
          JOIN technicians t2 ON t2.id = jt.technician_id
          WHERE jt.job_id = j.id
-       )                                                              AS technician_names,
-       c.name                                                         AS client_name,
-       j.category                                                     AS visit_category,
+       )                                        AS technician_names,
+       j.contact_person,
+       j.contact_phone,
+       ${VISIT_STATUS_SQL}                      AS visit_status,
        j.status,
-       CASE WHEN r.id IS NOT NULL THEN 'Received' ELSE 'Not Received' END AS service_report_status,
-       CASE WHEN j.status NOT IN ('Closed', 'Cancelled') THEN 'Yes' ELSE 'No' END AS pending_visit,
-       COALESCE(a.status::text, 'N/A')                                AS amc_po_status,
-       a.service_date_1,
-       a.service_date_2,
-       a.service_date_3,
-       a.service_date_4,
-       a.service_date_5,
-       a.service_date_6
+       j.remarks,
+       j.amc_id,
+       EXISTS (SELECT 1 FROM reports r WHERE r.job_id = j.id) AS has_report
      FROM jobs j
-     LEFT JOIN clients c ON c.id = j.client_id
-     LEFT JOIN LATERAL (
-       SELECT r2.id FROM reports r2 WHERE r2.job_id = j.id LIMIT 1
-     ) r ON true
-     LEFT JOIN LATERAL (
-       SELECT a2.status,
-              a2.service_date_1, a2.service_date_2, a2.service_date_3,
-              a2.service_date_4, a2.service_date_5, a2.service_date_6
-       FROM amc_contracts a2
-       WHERE a2.client_id = j.client_id
-       ORDER BY a2.created_at DESC
-       LIMIT 1
-     ) a ON true
-     WHERE ${where}
-     ORDER BY COALESCE(j.scheduled_date, j.start_date) ASC, j.id ASC`,
+     LEFT JOIN clients       c  ON c.id  = j.client_id
+     LEFT JOIN amc_contracts a  ON a.id  = j.amc_id
+     LEFT JOIN client_plants jp ON jp.id = j.plant_id
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY ${VISIT_DATE_SQL} ASC, c.name ASC, j.id ASC`,
     values
   );
-
   return result.rows;
+};
+
+const validateFilters = (res, q) => {
+  if (q.visit_status && !isValidVisitStatus(q.visit_status)) {
+    sendError(res, 400, ERROR_CODES.VALIDATION_ERROR,
+      `Invalid visit_status. Allowed: ${VISIT_STATUSES.join(', ')}.`, { field: 'visit_status' });
+    return false;
+  }
+  return true;
 };
 
 // ────────────────────────────────────────────────────────────
 // GET /api/reports/visit-schedule/excel
-//   ?month=6&year=2026           — full month
-//   ?month=6&year=2026&day=15   — single day
-//   Optional: &technician_id= &status= &category=
+// Columns: Sr. No. | Visit Date | Client Name | Plant Location |
+//          Visit Type | Technician Name | Client User Name |
+//          then Plant Name, Contact No., Visit Status, Remarks,
+//          Service Report, Visit ID, AMC ID
 // ────────────────────────────────────────────────────────────
+const VISIT_FILL = {
+  Completed:   'FFD1FAE5',
+  Planned:     'FFDBEAFE',
+  Rescheduled: 'FFFEF3C7',
+  Pending:     'FFFEE2E2',
+};
+
 const getMonthlyVisitExcel = async (req, res) => {
   try {
-    const year  = parseInt(req.query.year)  || new Date().getFullYear();
-    const month = parseInt(req.query.month) || (new Date().getMonth() + 1);
-    const day   = req.query.day ? parseInt(req.query.day) : null;
-    const { technician_id, status, category } = req.query;
+    const range = resolveRange(req.query);
+    if (range.error) return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR, range.error);
+    if (!validateFilters(res, req.query)) return;
 
-    if (month < 1 || month > 12) {
-      return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR,
-        'Month must be between 1 and 12.', { field: 'month' });
-    }
+    const visits = await loadVisits(range, req.query);
 
-    const visits = await buildVisitQuery({ year, month, day, technician_id, status, category });
-
-    // ── Build Excel workbook ─────────────────────────────
     const wb = new ExcelJS.Workbook();
     wb.creator = 'VDTI Service Hub';
     wb.created = new Date();
+    const ws = wb.addWorksheet('Visit Schedule', { views: [{ state: 'frozen', ySplit: 4 }] });
 
-    const monthName = MONTHS[month - 1];
-    const sheetTitle = day
-      ? `${String(day).padStart(2, '0')} ${monthName} ${year}`
-      : `${monthName} ${year}`;
-    const ws = wb.addWorksheet(sheetTitle);
+    const headers = [
+      'Sr. No.', 'Visit Date', 'Client Name', 'Plant Location', 'Visit Type', 'Technician Name', 'Client User Name',
+      'Plant Name', 'Contact No.', 'Visit Status', 'Remarks', 'Service Report', 'Visit ID', 'AMC ID',
+    ];
 
-    const COL_COUNT = 14;
-
-    // ── Title row ────────────────────────────────────────
-    ws.mergeCells(`A1:N1`);
-    const titleCell = ws.getCell('A1');
-    titleCell.value = `Visit Schedule Report — ${sheetTitle}`;
-    titleCell.font = { bold: true, size: 16, color: { argb: 'FF1F2937' } };
+    // ── Title + info ─────────────────────────────────────
+    ws.mergeCells(1, 1, 1, headers.length);
+    const titleCell = ws.getCell(1, 1);
+    titleCell.value     = `Visit Schedule — ${range.label}`;
+    titleCell.font      = { bold: true, size: 16, color: { argb: 'FF1F2937' } };
     titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
     ws.getRow(1).height = 35;
 
-    // ── Generated info row ───────────────────────────────
-    ws.mergeCells('A2:N2');
-    const infoCell = ws.getCell('A2');
-    infoCell.value = `Generated on: ${new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' })}  |  Total Visits: ${visits.length}`;
-    infoCell.font = { size: 10, italic: true, color: { argb: 'FF6B7280' } };
+    ws.mergeCells(2, 1, 2, headers.length);
+    const infoCell = ws.getCell(2, 1);
+    infoCell.value     = `Generated on: ${new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' })}  |  Total Visits: ${visits.length}`;
+    infoCell.font      = { size: 10, italic: true, color: { argb: 'FF6B7280' } };
     infoCell.alignment = { horizontal: 'center' };
-
     ws.addRow([]);
 
-    // ── Header row ───────────────────────────────────────
-    const headers = [
-      'Year',
-      'Date',
-      'Technician Name',
-      'Client Name',
-      'Visit Category',
-      'Service Report',
-      'Pending Visit',
-      'AMC PO Status',
-      '1st Visit Date',
-      '2nd Visit Date',
-      '3rd Visit Date',
-      '4th Visit Date',
-      '5th Visit Date',
-      '6th Visit Date',
-    ];
-
+    // ── Header ───────────────────────────────────────────
     const headerRow = ws.addRow(headers);
     headerRow.height = 30;
     headerRow.eachCell((cell) => {
-      cell.font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF065F46' } };
+      cell.font      = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+      cell.fill      = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF065F46' } };
       cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
-      cell.border = {
-        top: { style: 'thin' }, bottom: { style: 'thin' },
-        left: { style: 'thin' }, right: { style: 'thin' },
-      };
+      cell.border    = { top: { style: 'thin' }, bottom: { style: 'thin' }, left: { style: 'thin' }, right: { style: 'thin' } };
     });
 
-    // ── Status colours ───────────────────────────────────
-    const statusColors = {
-      'Closed':      'FFD1FAE5',
-      'In Progress': 'FFDBEAFE',
-      'Assigned':    'FFFEF3C7',
-      'Raised':      'FFFEE2E2',
-      'Cancelled':   'FFF3F4F6',
-    };
-
-    const amcStatusColors = {
-      'Active':        'FF065F46',
-      'Expiring Soon': 'FFB45309',
-      'Expired':       'FFB91C1C',
-      'N/A':           'FF6B7280',
-    };
-
-    // ── Data rows ────────────────────────────────────────
+    // ── Rows ─────────────────────────────────────────────
     visits.forEach((v, i) => {
+      const dateText = v.end_date && fmtDate(v.end_date) !== fmtDate(v.visit_date)
+        ? `${fmtDate(v.visit_date)} – ${fmtDate(v.end_date)}`
+        : fmtDate(v.visit_date);
+
       const row = ws.addRow([
-        v.year || year,
-        v.visit_date ? fmtDate(v.visit_date) : 'Not Scheduled',
-        v.technician_names || 'Unassigned',
-        v.client_name || '—',
-        v.visit_category || '—',
-        v.service_report_status,
-        v.pending_visit,
-        v.amc_po_status,
-        fmtDate(v.service_date_1),
-        fmtDate(v.service_date_2),
-        fmtDate(v.service_date_3),
-        fmtDate(v.service_date_4),
-        fmtDate(v.service_date_5),
-        fmtDate(v.service_date_6),
+        i + 1,
+        dateText,
+        v.client_name      || '—',
+        v.plant_location   || '—',
+        v.visit_type       || '—',
+        v.technician_names || 'Not Assigned',
+        v.contact_person   || '—',
+        v.plant_name       || '—',
+        v.contact_phone    || '—',
+        v.status === 'Cancelled' ? 'Cancelled' : v.visit_status,
+        v.remarks          || '',
+        v.has_report ? 'Received' : 'Not Received',
+        v.job_id,
+        v.amc_id           || '—',
       ]);
 
-      row.eachCell((cell) => {
+      row.eachCell({ includeEmpty: true }, (cell) => {
         cell.alignment = { vertical: 'middle', wrapText: true };
-        cell.border = {
-          top: { style: 'thin', color: { argb: 'FFE5E7EB' } },
+        cell.border    = {
+          top:    { style: 'thin', color: { argb: 'FFE5E7EB' } },
           bottom: { style: 'thin', color: { argb: 'FFE5E7EB' } },
-          left: { style: 'thin', color: { argb: 'FFE5E7EB' } },
-          right: { style: 'thin', color: { argb: 'FFE5E7EB' } },
+          left:   { style: 'thin', color: { argb: 'FFE5E7EB' } },
+          right:  { style: 'thin', color: { argb: 'FFE5E7EB' } },
         };
       });
+      [1, 2, 10, 12].forEach(c => { row.getCell(c).alignment = { horizontal: 'center', vertical: 'middle' }; });
 
-      // Alternate row shading
-      if (i % 2 === 1) {
-        row.eachCell((cell) => {
-          if (!cell.fill || !cell.fill.fgColor || cell.fill.fgColor.argb === 'FF000000') {
-            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF9FAFB' } };
-          }
-        });
-      }
+      const vs = row.getCell(10);
+      vs.font = { bold: true };
+      vs.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: VISIT_FILL[v.visit_status] || 'FFF3F4F6' } };
 
-      // Service Report column (col 6) — colour
-      const srCell = row.getCell(6);
-      srCell.font = { bold: true, color: { argb: v.service_report_status === 'Received' ? 'FF065F46' : 'FFB91C1C' } };
-      srCell.alignment = { horizontal: 'center', vertical: 'middle' };
-
-      // Pending Visit column (col 7)
-      const pvCell = row.getCell(7);
-      pvCell.font = { bold: true, color: { argb: v.pending_visit === 'Yes' ? 'FFB45309' : 'FF065F46' } };
-      pvCell.alignment = { horizontal: 'center', vertical: 'middle' };
-
-      // AMC PO Status column (col 8)
-      const amcCell = row.getCell(8);
-      const amcArgb = amcStatusColors[v.amc_po_status] || 'FF6B7280';
-      amcCell.font = { bold: true, color: { argb: amcArgb } };
-      amcCell.alignment = { horizontal: 'center', vertical: 'middle' };
-
-      // Year column (col 1) — center
-      row.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
+      const sr = row.getCell(12);
+      sr.font = { bold: true, color: { argb: v.has_report ? 'FF065F46' : 'FFB91C1C' } };
     });
 
-    // ── Column widths ────────────────────────────────────
     ws.columns = [
-      { width: 8  },   // Year
-      { width: 16 },   // Date
-      { width: 26 },   // Technician Name
-      { width: 26 },   // Client Name
-      { width: 22 },   // Visit Category
-      { width: 20 },   // Service Report
-      { width: 14 },   // Pending Visit
-      { width: 16 },   // AMC PO Status
-      { width: 15 },   // 1st Visit Date
-      { width: 15 },   // 2nd Visit Date
-      { width: 15 },   // 3rd Visit Date
-      { width: 15 },   // 4th Visit Date
-      { width: 15 },   // 5th Visit Date
-      { width: 15 },   // 6th Visit Date
+      { width: 7 },  { width: 14 }, { width: 28 }, { width: 32 }, { width: 16 }, { width: 24 }, { width: 22 },
+      { width: 20 }, { width: 15 }, { width: 13 }, { width: 30 }, { width: 14 }, { width: 12 }, { width: 11 },
     ];
 
-    // ── Summary section ──────────────────────────────────
+    // ── Summary ──────────────────────────────────────────
     ws.addRow([]);
-    ws.addRow([]);
-
-    const summaryTitleRow = ws.addRow(['Summary']);
-    summaryTitleRow.getCell(1).font = { bold: true, size: 13, color: { argb: 'FF1F2937' } };
-
-    const statusCounts   = {};
-    const categoryCounts = {};
-    let receivedCount    = 0;
-    let pendingCount     = 0;
-
+    ws.addRow(['', 'Summary']).getCell(2).font = { bold: true, size: 13 };
+    const counts = {};
     for (const v of visits) {
-      statusCounts[v.status]           = (statusCounts[v.status] || 0) + 1;
-      categoryCounts[v.visit_category] = (categoryCounts[v.visit_category] || 0) + 1;
-      if (v.service_report_status === 'Received') receivedCount++;
-      if (v.pending_visit === 'Yes')              pendingCount++;
+      const k = v.status === 'Cancelled' ? 'Cancelled' : v.visit_status;
+      counts[k] = (counts[k] || 0) + 1;
     }
-
-    ws.addRow(['Status Breakdown']);
-    ws.lastRow.getCell(1).font = { bold: true, size: 11 };
-    for (const [stat, count] of Object.entries(statusCounts)) {
-      ws.addRow(['', stat, count]);
-    }
+    for (const [k, n] of Object.entries(counts)) ws.addRow(['', k, n]);
     ws.addRow(['', 'Total', visits.length]).getCell(3).font = { bold: true };
 
-    ws.addRow([]);
-    ws.addRow(['Visit Category Breakdown']);
-    ws.lastRow.getCell(1).font = { bold: true, size: 11 };
-    for (const [cat, count] of Object.entries(categoryCounts)) {
-      ws.addRow(['', cat, count]);
-    }
-
-    ws.addRow([]);
-    ws.addRow(['Service Report Summary']);
-    ws.lastRow.getCell(1).font = { bold: true, size: 11 };
-    ws.addRow(['', 'Received',     receivedCount]);
-    ws.addRow(['', 'Not Received', visits.length - receivedCount]);
-    ws.addRow(['', 'Pending Visits', pendingCount]);
-
-    // ── Send file ────────────────────────────────────────
-    const filename = day
-      ? `Visit_Report_${String(day).padStart(2, '0')}_${monthName}_${year}.xlsx`
-      : `Visit_Report_${monthName}_${year}.xlsx`;
-
+    // ── Send ─────────────────────────────────────────────
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-
+    res.setHeader('Content-Disposition', `attachment; filename="Visit_Schedule_${range.fileTag}.xlsx"`);
     await wb.xlsx.write(res);
     res.end();
 
   } catch (error) {
-    console.error('Monthly visit Excel error:', error);
+    console.error('Visit schedule Excel error:', error);
     if (!res.headersSent) return Errors.internalError(res);
   }
 };
 
 // ────────────────────────────────────────────────────────────
 // GET /api/reports/visit-schedule
-// JSON version — same data, no download
+// JSON version — same rows and filters, paginated
 // ────────────────────────────────────────────────────────────
 const getMonthlyVisitJSON = async (req, res) => {
   try {
-    const year  = parseInt(req.query.year)  || new Date().getFullYear();
-    const month = parseInt(req.query.month) || (new Date().getMonth() + 1);
-    const day   = req.query.day ? parseInt(req.query.day) : null;
+    const range = resolveRange(req.query);
+    if (range.error) return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR, range.error);
+    if (!validateFilters(res, req.query)) return;
+
     const page  = Math.max(1, parseInt(req.query.page)  || 1);
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 50));
-    const { technician_id, status, category } = req.query;
 
-    if (month < 1 || month > 12) {
-      return sendError(res, 400, ERROR_CODES.VALIDATION_ERROR,
-        'Month must be between 1 and 12.', { field: 'month' });
-    }
-
-    const visits = await buildVisitQuery({ year, month, day, technician_id, status, category });
+    const visits = await loadVisits(range, req.query);
     const total  = visits.length;
-    const paged  = visits.slice((page - 1) * limit, page * limit);
 
-    const summary = {
-      total_visits:        total,
-      completed:           visits.filter(v => v.status === 'Closed').length,
-      in_progress:         visits.filter(v => v.status === 'In Progress').length,
-      assigned:            visits.filter(v => v.status === 'Assigned').length,
-      pending:             visits.filter(v => v.status === 'Raised').length,
-      cancelled:           visits.filter(v => v.status === 'Cancelled').length,
-      report_received:     visits.filter(v => v.service_report_status === 'Received').length,
-      report_not_received: visits.filter(v => v.service_report_status === 'Not Received').length,
-      pending_visits:      visits.filter(v => v.pending_visit === 'Yes').length,
-    };
+    const summary = { total_visits: total };
+    for (const s of VISIT_STATUSES) summary[s.toLowerCase()] = visits.filter(v => v.status !== 'Cancelled' && v.visit_status === s).length;
+    summary.cancelled       = visits.filter(v => v.status === 'Cancelled').length;
+    summary.report_received = visits.filter(v => v.has_report).length;
 
     return res.status(200).json({
       success: true,
-      month:   MONTHS[month - 1],
-      year,
-      day:     day || null,
+      range:   { from: range.from, to: range.to, label: range.label },
       summary,
-      data: paged,
-      pagination: {
-        total,
-        page,
-        limit,
-        total_pages: Math.ceil(total / limit),
-      },
+      data: visits.slice((page - 1) * limit, page * limit),
+      pagination: { total, page, limit, total_pages: Math.ceil(total / limit) },
     });
 
   } catch (error) {
-    console.error('Monthly visit JSON error:', error);
+    console.error('Visit schedule JSON error:', error);
     return Errors.internalError(res);
   }
 };
